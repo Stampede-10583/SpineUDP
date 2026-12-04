@@ -133,6 +133,11 @@ constexpr std::size_t raw_off_module(std::size_t i) {return kRawHeaderSize + kRa
 constexpr std::size_t raw_off_pigeon(std::size_t n) {return kRawHeaderSize + kRawModuleStride * n;}
 constexpr std::size_t raw_off_scimu(std::size_t n) {return raw_off_pigeon(n) + kRawPigeonSize;}
 constexpr bool raw_module_count_ok(std::size_t n) {return n >= 1 && n <= kRawMaxModules;}
+// What the companion accepts as its configured module count: exactly this robot's 4 (decision D3).
+constexpr bool raw_robot_module_count_ok(std::int64_t n)
+{
+  return n == static_cast<std::int64_t>(kRawRobotModuleCount);
+}
 
 // Default ports (docs/spine-link.md section 1).
 inline constexpr std::uint16_t kOdometryPort = 5801;

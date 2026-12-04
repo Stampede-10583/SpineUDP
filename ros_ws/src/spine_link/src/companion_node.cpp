@@ -116,7 +116,7 @@ public:
       declare_parameter<std::int64_t>("raw_odometry_port", protocol::kRawOdometryPort);
     const auto raw_modules = declare_parameter<std::int64_t>(
       "raw_module_count", static_cast<std::int64_t>(protocol::kRawRobotModuleCount));
-    if (raw_modules != static_cast<std::int64_t>(protocol::kRawRobotModuleCount)) {
+    if (!protocol::raw_robot_module_count_ok(raw_modules)) {
       // Decision D3 (2026-12-03): this robot is fixed at 4 modules on both ends.
       throw std::invalid_argument(
               "raw_module_count must be " + std::to_string(protocol::kRawRobotModuleCount) +
@@ -236,13 +236,13 @@ private:
           if (len < 0) {
             break;  // EAGAIN: drained
           }
-          const auto n = static_cast<std::size_t>(len);
+          const auto size = static_cast<std::size_t>(len);
           if (fd == odom_fd_) {
-            on_odometry_datagram(buf.data(), n);
+            on_odometry_datagram(buf.data(), size);
           } else if (fd == trig_fd_) {
-            on_trigger_datagram(buf.data(), n);
+            on_trigger_datagram(buf.data(), size);
           } else if (fd == raw_fd_) {
-            on_raw_odometry_datagram(buf.data(), n);
+            on_raw_odometry_datagram(buf.data(), size);
           }
         }
       }
@@ -312,6 +312,7 @@ private:
     if (r.restarted) {
       ++rio_restarts_;
       stall_.reset();  // the never-seen timer restarts with the new run
+      trig_stalled_ = false;  // reset() ends any episode without a stall_ended
       last_restart_ts_ = r.fresh[0].timestamp;
       emit_event(msg::LinkEvent::RIO_RESTART, r.fresh[0].timestamp,
         "detected on Stream 3; trigger history reset");
@@ -349,6 +350,7 @@ private:
     if (r.outcome == OdometryTracker::Outcome::kRestart) {
       // Like Stream 1: an event only. rio_restarts counts Stream 3 detections.
       stall_.reset();
+      trig_stalled_ = false;  // reset() ends any episode without a stall_ended
       emit_event(msg::LinkEvent::RIO_RESTART, p->sample_ts, "detected on Stream 4");
     }
     if (r.gap > 0) {

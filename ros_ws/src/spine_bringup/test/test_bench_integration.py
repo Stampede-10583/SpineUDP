@@ -25,6 +25,7 @@ from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from launch_ros.actions import ComposableNodeContainer
 from launch_ros.descriptions import ComposableNode
 from ament_index_python.packages import get_package_share_directory
+from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus
 from spine_interfaces.msg import LinkEvent, LinkStats, SpineRawOdometry
 
 sys.path.insert(0, os.path.dirname(__file__))
@@ -80,6 +81,8 @@ class TestBench(unittest.TestCase):
         cls.events = []
         cls.node.create_subscription(LinkStats, 'spine/stats', cls.stats.append, 10)
         cls.node.create_subscription(SpineRawOdometry, 'spine/raw_odometry', cls.raw.append, 200)
+        cls.diag = []
+        cls.node.create_subscription(DiagnosticArray, '/diagnostics', cls.diag.append, 10)
         qos = QoSProfile(depth=100, reliability=ReliabilityPolicy.RELIABLE,
                          durability=DurabilityPolicy.TRANSIENT_LOCAL)
         cls.node.create_subscription(LinkEvent, 'spine/events', cls.events.append, qos)
@@ -97,11 +100,22 @@ class TestBench(unittest.TestCase):
     def test_link_end_to_end(self):
         rio = FakeRio('127.0.0.1', ODOM_PORT, TRIG_PORT, POSE_PORT, raw_port=RAW_PORT)
         try:
-            self.spin_for(1.5)  # let the container come up
-            # Run 1, with network faults: Streams 1 and 4 flow 0.8 s before the first trigger,
-            # and the triggers pause for 1 s while Stream 4 reports the robot disabled.
-            rio.run(5.8, no_trigger_lead_s=0.8, trigger_pause=(3.0, 1.0))
+            # Let the container come up: wait for the companion's first stats message, so the
+            # no-trigger lead below isn't eaten by a slow start.
+            deadline = time.monotonic() + 30.0
+            while not self.stats and time.monotonic() < deadline:
+                rclpy.spin_once(self.node, timeout_sec=0.05)
+            self.assertTrue(self.stats, 'companion never published spine/stats')
+            self.spin_for(0.5)
+            # Run 1, with network faults: Streams 1 and 4 flow 1.5 s before the first trigger,
+            # and from 4.5 s the triggers stop for good while Stream 4 reports the robot
+            # disabled, so a stall is still active when the robot program restarts.
+            diag_before = len(self.diag)
+            rio.run(7.5, no_trigger_lead_s=1.5, trigger_pause=(4.5, 3.0))
             rio.run(3.0, faults=False)     # robot-program restart: seqs from 0, clock continues
+            # The /diagnostics history (depth 10, 4 Hz) now holds run 2's last 2.5 s.
+            self.spin_for(0.3)
+            run2_diag = self.diag[diag_before:]
             self.spin_for(3.0)             # stale poses flush, final stats arrive
         finally:
             rio.close()
@@ -161,3 +175,9 @@ class TestBench(unittest.TestCase):
         self.assertEqual(len(stalls), rio.trigger_pauses)
         self.assertTrue(any('no trigger seen' in e.detail for e in stalls))
         self.assertTrue(any('gated on enable' in e.detail for e in stalls))
+        # The restart ended the stall that was active at the time: run 2's diagnostics recover.
+        companion = [st for a in run2_diag for st in a.status if st.name.startswith('spine_link')]
+        self.assertTrue(companion, 'no /diagnostics from run 2')
+        self.assertTrue(any(st.level == DiagnosticStatus.OK for st in companion),
+                        'diagnostics stuck after a restart during a stall: '
+                        + str([st.message for st in companion]))

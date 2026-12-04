@@ -235,3 +235,13 @@ TEST(Protocol, RawOdometryStampsAreBitExact)
   EXPECT_EQ(bits(out->sc_ts), std::uint64_t{0x7FF80000DEADBEEF});
   EXPECT_EQ(out->status, std::int64_t{0x1FFFFF});
 }
+
+// The companion's raw_module_count parameter: this robot is fixed at 4 (decision D3), even though
+// the layout functions are general for the library vectors.
+TEST(Protocol, CompanionAcceptsOnlyFourModules)
+{
+  EXPECT_TRUE(p::raw_robot_module_count_ok(4));
+  for (std::int64_t bad : {-1, 0, 1, 3, 5, 8, 9}) {
+    EXPECT_FALSE(p::raw_robot_module_count_ok(bad)) << bad;
+  }
+}
