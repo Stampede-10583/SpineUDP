@@ -49,6 +49,10 @@ ORIN_COUNTERS = {
     'triggers_missed': 'triggersMissed',
     'decode_errors': 'decodeErrors',
     'rio_restarts': 'rioRestarts',
+    'raw_recvd': 'rawRecvd',
+    'raw_seq_gaps': 'rawSeqGaps',
+    'raw_decode_errors': 'rawDecodeErrors',
+    'trig_stalls': 'trigStalls',
 }
 
 EVENT_KINDS = {
@@ -56,6 +60,8 @@ EVENT_KINDS = {
     LinkEvent.TRIGGER_GAP: 'TRIGGER_GAP',
     LinkEvent.DECODE_ERROR: 'DECODE_ERROR',
     LinkEvent.ODOM_GAP: 'ODOM_GAP',
+    LinkEvent.RAW_ODOM_GAP: 'RAW_ODOM_GAP',
+    LinkEvent.TRIGGER_STALL: 'TRIGGER_STALL',
 }
 
 RIO_TABLES = ('VisionLink', 'SpineBench')

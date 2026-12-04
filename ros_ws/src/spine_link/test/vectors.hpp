@@ -1,6 +1,7 @@
 // Loader for test/data/spine-link-vectors.txt (format described in that file's header).
 #pragma once
 
+#include <bit>
 #include <cstdint>
 #include <cstdlib>
 #include <fstream>
@@ -15,7 +16,7 @@ namespace spine::test
 
 struct Vector
 {
-  std::string stream;  // odom | pose | trig
+  std::string stream;  // odom | pose | trig | raw
   std::string name;
   std::map<std::string, std::string> fields;  // raw text, parsed per field type by the caller
   std::vector<std::uint8_t> expect;
@@ -35,9 +36,23 @@ inline std::vector<std::uint8_t> parse_hex(const std::string & hex)
 
 inline std::int64_t as_i64(const std::string & s) {return std::stoll(s);}
 
-// strtod parses both decimal and C99 hex-float exactly.
+// strtod parses both decimal and C99 hex-float exactly. "bits:0x<16 hex>" is the exact IEEE-754
+// bit pattern, used for non-finite values so NaN payloads survive.
 inline double as_f64(const std::string & s)
 {
+  const std::string prefix = "bits:0x";
+  if (s.rfind(prefix, 0) == 0) {
+    const std::string hex = s.substr(prefix.size());
+    if (hex.size() != 16) {
+      throw std::runtime_error("bits: needs 16 hex digits: '" + s + "'");
+    }
+    std::size_t used = 0;
+    const unsigned long long b = std::stoull(hex, &used, 16);
+    if (used != hex.size()) {
+      throw std::runtime_error("bad bits: literal '" + s + "'");
+    }
+    return std::bit_cast<double>(static_cast<std::uint64_t>(b));
+  }
   char * end = nullptr;
   const double v = std::strtod(s.c_str(), &end);
   if (end == s.c_str() || *end != '\0') {

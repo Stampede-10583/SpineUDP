@@ -194,3 +194,7 @@ ros_ws/install/
 ros_ws/log/
 ros_ws/.venv/
 ros_ws/spine_logs/
+
+# Python bytecode
+__pycache__/
+*.pyc
