@@ -198,3 +198,8 @@ ros_ws/spine_logs/
 # Python bytecode
 __pycache__/
 *.pyc
+
+# TavSLAM handover documents: kept locally, never published (the repo is public)
+docs/handover/
+# Windows download sidecars
+*:Zone.Identifier

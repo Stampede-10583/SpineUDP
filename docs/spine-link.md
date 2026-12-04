@@ -109,7 +109,7 @@ The robot controller (a roboRIO 2 today; the library is also meant to run on Sys
 
 ### Stream 4: raw odometry, RIO → Orin, 168 + 48·N bytes (360 B for N = 4)
 
-The sensors underneath Stream 1, for the estimator's slip detection, per-module calibration and gyro scale/bias. Layout `stream4-provisional-d2845df-6.2`, as specified by TavSLAM (`docs/handover/SPINE_HANDOVER_2026-12-03.md` §2); provisional until TavSLAM's open questions on `NoMotionCount`, a separate `drive_current` stamp and the SystemCore IMU fields are settled. Sent on the Stream 1 thread in the same 200 Hz tick (Stream 4 first), with its own socket and its own `seq`.
+The sensors underneath Stream 1, for the estimator's slip detection, per-module calibration and gyro scale/bias. Layout `stream4-provisional-d2845df-6.2`, as specified by TavSLAM in its handover of 2026-12-03, §2 (`docs/handover/SPINE_HANDOVER_2026-12-03.md`, kept locally and not in the public repo); provisional until TavSLAM's open questions on `NoMotionCount`, a separate `drive_current` stamp and the SystemCore IMU fields are settled. Sent on the Stream 1 thread in the same 200 Hz tick (Stream 4 first), with its own socket and its own `seq`.
 
 **N:** the offset formulas below are general for N = 1..8 (the status bitfield has 8 drive and 8 steer bits). **This robot is fixed at N = 4** (decision D3): `Config.rawModuleCount` and the companion's `raw_module_count` both reject any other value at startup.
 

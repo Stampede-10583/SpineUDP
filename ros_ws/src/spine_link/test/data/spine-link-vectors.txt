@@ -26,7 +26,7 @@
 # sim/testdata/golden_stream4/expected.json, layout stream4-provisional-d2845df-6.2, sha256
 #   1be28c77eb2faad0751195d9f6726e93be2bffc16668402f6e2c8d49747788b3
 # ), with `expect` copied byte for byte
-# from docs/handover/SPINE_HANDOVER_2026-12-03.md appendix C. So Java, C++ and TavSLAM's own codec are all held
+# from TavSLAM's handover of 2026-12-03, appendix C (kept locally, not in the repo). So Java, C++ and TavSLAM's own codec are all held
 # to the same bytes. Their n8_all_status_bits sets reserved status bits 21-63 on purpose: a
 # decoder-only test showing status passes through untouched; real senders keep those bits zero.
 # The robot is fixed at N = 4; the N = 1 and N = 8 vectors test the library's general layout only.
