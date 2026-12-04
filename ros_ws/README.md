@@ -4,8 +4,8 @@ The Orin end of the Spine RIO-Orin UDP link, as a ROS 2 Lyrical colcon workspace
 
 | Package | What it is |
 |---|---|
-| `spine_interfaces` | Messages: `SpineOdometry`, `SpineTrigger`, `FusedPose`, `LinkStats`, `LinkEvent`, `AdapterStats`. RIO time only ever lives in `float64` fields. |
-| `spine_link` | C++. `protocol.hpp` (wire format, mirrors `VisionLinkProtocol`), the Stream 3 trigger table, the Stream 2 order gate and withhold pipeline, plus two components: `spine::SpineCompanionNode` (speaks Streams 1, 2 and 3) and `spine::SyntheticPoseNode` (stands in for the adapter + TavSLAM). The golden vectors shared with the Java tests are in `test/data/`. |
+| `spine_interfaces` | Messages: `SpineOdometry`, `SpineTrigger`, `SpineRawOdometry`, `FusedPose`, `LinkStats`, `LinkEvent`, `AdapterStats`. RIO time only ever lives in `float64` fields. |
+| `spine_link` | C++. `protocol.hpp` (wire format, mirrors `VisionLinkProtocol`), the Stream 3 trigger table, the Stream 2 order gate and withhold pipeline, plus the trigger stall check and two components: `spine::SpineCompanionNode` (speaks Streams 1, 2, 3 and 4) and `spine::SyntheticPoseNode` (stands in for the adapter + TavSLAM). The golden vectors shared with the Java tests are in `test/data/`. |
 | `spine_stats` | Python. Publishes `Spine/Orin/*` to NetworkTables as an NT4 client and writes rotating JSONL logs of both ends. |
 | `spine_bringup` | `bench.launch.py`, `orin.launch.py`, `config/spine.yaml`, and the fake-RIO integration test. |
 
