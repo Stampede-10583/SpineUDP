@@ -64,4 +64,31 @@ public final class SyntheticOdometrySource implements OdometrySource {
     double omega = kSpin + kWobbleAmp * kWobbleFreq * Math.cos(kWobbleFreq * t);
     dest.set(timestamp, x, y, theta, vx, vy, omega);
   }
+
+  /**
+   * Returns the unwrapped heading at an explicit controller time: the same angle as {@link
+   * #fillAt}'s {@code theta}, without the wrap to (-pi, pi]. Thread-safe.
+   *
+   * @param timestamp controller timestamp, in seconds
+   * @return the heading, in radians, continuous over time
+   */
+  public double headingUnwrappedAt(double timestamp) {
+    double t = timestamp - m_startTime;
+    return kHeading0 + kSpin * t + kWobbleAmp * Math.sin(kWobbleFreq * t);
+  }
+
+  /**
+   * Writes the path's odometry-frame acceleration at an explicit controller time into {@code
+   * out}: {@code out[0] = d(vx)/dt}, {@code out[1] = d(vy)/dt}, {@code out[2] = d(omega)/dt}.
+   * Thread-safe and allocation-free.
+   *
+   * @param timestamp controller timestamp, in seconds
+   * @param out array of at least 3 elements to overwrite
+   */
+  public void accelAt(double timestamp, double[] out) {
+    double t = timestamp - m_startTime;
+    out[0] = -kAmpX * kFreqX * kFreqX * Math.sin(kFreqX * t);
+    out[1] = -kAmpY * kFreqY * kFreqY * Math.sin(kFreqY * t);
+    out[2] = -kWobbleAmp * kWobbleFreq * kWobbleFreq * Math.sin(kWobbleFreq * t);
+  }
 }

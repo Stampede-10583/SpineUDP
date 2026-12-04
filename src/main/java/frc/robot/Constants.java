@@ -28,6 +28,10 @@ public final class Constants {
     public static final int kOdometryPort = 5801;
     public static final int kVisionPosePort = 5802;
     public static final int kTriggerTablePort = 5803;
+    public static final int kRawOdometryPort = 5804;
+
+    /** Swerve modules in Stream 4. Fixed at four for this robot; the library rejects any other. */
+    public static final int kRawModuleCount = 4;
 
     public static final int kOdometryRateHz = 200;
     public static final int kVisionRingSize = 64;
@@ -53,7 +57,7 @@ public final class Constants {
      * #kOrinIp} on a real RIO or {@link #kSimOrinIp} in simulation. Creates the Preference with the
      * default so it shows up in NetworkTables for editing.
      *
-     * @return the host Streams 1 and 3 are sent to
+     * @return the host Streams 1, 3 and 4 are sent to
      */
     public static String orinHost() {
       String fallback = RobotBase.isSimulation() ? kSimOrinIp : kOrinIp;
@@ -65,7 +69,7 @@ public final class Constants {
     /**
      * Builds the link configuration for the given Orin host.
      *
-     * @param host the host Streams 1 and 3 are sent to
+     * @param host the host Streams 1, 3 and 4 are sent to
      * @return the link configuration
      */
     public static SpineUDP.Config kLinkConfig(String host) {
@@ -79,7 +83,9 @@ public final class Constants {
           kVisionSocketRcvBufBytes,
           kVisionMaxAgeSeconds,
           kStatsPublishPeriodSeconds,
-          kStatsTable);
+          kStatsTable,
+          kRawOdometryPort,
+          kRawModuleCount);
     }
 
     private VisionLinkConstants() {}
