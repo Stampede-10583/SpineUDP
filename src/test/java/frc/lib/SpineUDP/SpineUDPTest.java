@@ -352,7 +352,10 @@ class SpineUDPTest {
       writer.join();
     }
     System.out.println("[seqlock] " + snapshots + " snapshots, " + retries + " retries");
-    assertTrue(snapshots > 1000);
+    // Floor on accepted snapshots, only so that the consistency check above has run enough times.
+    // It is not a throughput requirement: a busy shared CI machine produced 785 in one second
+    // (2026-12-29) where a desktop produces over 10,000.
+    assertTrue(snapshots >= 100, "only " + snapshots + " snapshots checked");
   }
 
   @Test
