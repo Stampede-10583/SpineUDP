@@ -4,7 +4,7 @@
   <name>spine_interfaces</name>
   <version>0.1.0</version>
   <description>Messages for the Spine RIO-Orin link: odometry, triggers, fused poses, stats and events. RIO time lives only in float64 fields.</description>
-  <maintainer email="jameskorten4@gmail.com">FRC Team 10583</maintainer>
+  <maintainer email="146459441+Lup1n5@users.noreply.github.com">FRC Team 10583</maintainer>
   <license>BSD-3-Clause</license>
 
   <buildtool_depend>ament_cmake</buildtool_depend>

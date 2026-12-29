@@ -13,7 +13,7 @@ setup(
     install_requires=['setuptools'],
     zip_safe=True,
     maintainer='FRC Team 10583',
-    maintainer_email='jameskorten4@gmail.com',
+    maintainer_email='146459441+Lup1n5@users.noreply.github.com',
     description='Spine link NT4 stats publisher and rotating JSONL logger',
     license='BSD-3-Clause',
     extras_require={'test': ['pytest']},
