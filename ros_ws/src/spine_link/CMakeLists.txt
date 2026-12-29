@@ -12,7 +12,7 @@ find_package(rclcpp_components REQUIRED)
 find_package(diagnostic_msgs REQUIRED)
 find_package(spine_interfaces REQUIRED)
 
-# ROS-free core: wire format, Stream 3 read rule, order gate.
+# ROS-free core: wire format, Stream 3 read rule, order gate, trigger stall check.
 add_library(spine_link_core STATIC src/trigger_table.cpp)
 target_include_directories(spine_link_core PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -64,6 +64,9 @@ if(BUILD_TESTING)
 
   ament_add_gtest(test_se2 test/test_se2.cpp)
   target_link_libraries(test_se2 spine_link_core)
+
+  ament_add_gtest(test_trigger_stall test/test_trigger_stall.cpp)
+  target_link_libraries(test_trigger_stall spine_link_core)
 endif()
 
 ament_export_include_directories(include/${PROJECT_NAME})

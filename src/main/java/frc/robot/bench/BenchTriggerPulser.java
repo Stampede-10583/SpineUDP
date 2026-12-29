@@ -26,6 +26,8 @@ public final class BenchTriggerPulser {
   private final double m_pulseSeconds;
   private final HalPeriodicThread m_thread;
 
+  private volatile boolean m_paused;
+
   /**
    * @param sender the Stream 3 sender to record triggers into
    * @param rateHz trigger rate
@@ -41,6 +43,9 @@ public final class BenchTriggerPulser {
   }
 
   private void tick() {
+    if (m_paused) {
+      return; // bench-only: no pulse and no trigger, to exercise the Orin's stall check
+    }
     if (m_dio != null) {
       m_dio.pulse(m_pulseSeconds);
     }
@@ -57,6 +62,16 @@ public final class BenchTriggerPulser {
   /** Stops pulsing. */
   public void stop() {
     m_thread.stop();
+  }
+
+  /**
+   * Pauses or resumes triggering without stopping the thread. While paused no pulse is fired and
+   * no trigger is recorded, so {@code triggerSeq} stays consecutive across the pause. Bench only.
+   *
+   * @param paused whether to pause
+   */
+  public void setPaused(boolean paused) {
+    m_paused = paused;
   }
 
   /**

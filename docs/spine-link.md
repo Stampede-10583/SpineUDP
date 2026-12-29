@@ -8,11 +8,12 @@ Source of truth on the robot side (this repo):
 - `src/main/java/frc/lib/SpineUDP/SpineUDP.java`: the protocol, sockets and threads. `VisionLinkProtocol` holds every offset.
 - `src/main/java/frc/robot/Constants.java`, `VisionLinkConstants`: addresses, ports and rates for the bench build.
 - `src/main/java/frc/robot/bench/SyntheticOdometrySource.java`: what the bench RIO puts into Stream 1 (a smooth synthetic path).
+- `src/main/java/frc/robot/bench/SyntheticRawOdometrySource.java`: what the bench RIO puts into Stream 4 (the sensors of a four-module swerve driving that same path, with fault injection).
 - `src/main/java/frc/robot/bench/BenchTriggerPulser.java`: what drives Stream 3 on the bench (60 Hz, optional DIO pulse).
 - `src/test/java/frc/lib/SpineUDP/SpineUDPTest.java`: working encode/decode examples over loopback.
 - `ros_ws/src/spine_link/test/data/spine-link-vectors.txt`: golden packets (field values and expected little-endian hex) that both ends' tests check.
 
-This repo ships only **synthetic producers**. The production Stream 1 sampler (real swerve encoders and gyro) and the production DIO camera pulser live in the robot project. They feed the same library classes, so everything below applies to them unchanged.
+This repo ships only **synthetic producers**. The production Stream 1 and Stream 4 sampler (real swerve encoders and gyro) and the production DIO camera pulser live in the robot project. They feed the same library classes, so everything below applies to them unchanged.
 
 Source of truth on the coprocessor side: `ros_ws/src/spine_link/` (the companion and synthetic nodes, with `include/spine_link/protocol.hpp` mirroring `VisionLinkProtocol`) and `ros_ws/src/spine_interfaces/` (the ROS messages in §3).
 
@@ -20,13 +21,16 @@ Source of truth on the coprocessor side: `ros_ws/src/spine_link/` (the companion
 
 ## 1. What the link is for
 
-The robot controller (a roboRIO 2 today; the library is also meant to run on SystemCore) drives the swerve drivetrain and owns the robot's pose estimate. An Orin-class coprocessor runs TavSLAM, which fuses camera AprilTag detections with the robot's odometry and produces a globally corrected field pose. Spine is the transport between them: three independent, one-directional UDP streams, each with its own socket and port.
+The robot controller (a roboRIO 2 today; the library is also meant to run on SystemCore) drives the swerve drivetrain and owns the robot's pose estimate. An Orin-class coprocessor runs TavSLAM, which fuses camera AprilTag detections with the robot's odometry and produces a globally corrected field pose. Spine is the transport between them: four independent, one-directional UDP streams, each with its own socket and port.
 
 | # | Name | Direction | Rate | Size | Default port (bound by) |
 |---|---|---|---|---|---|
 | 1 | Odometry | RIO → Orin | 200 Hz, fixed | 64 B | 5801 (Orin binds) |
 | 2 | Vision pose | Orin → RIO | event-driven, one per fused result | 40 B | 5802 (RIO binds, all interfaces) |
 | 3 | Trigger table | RIO → Orin | one per camera trigger pulse, ~60 Hz | 88 B | 5803 (Orin binds) |
+| 4 | Raw odometry | RIO → Orin | 200 Hz, same thread and tick as Stream 1 | 168 + 48·N B; **360 B** for this robot's N = 4 | 5804 (Orin binds) |
+
+- **Who reads what:** Stream 4 is TavSLAM's **only** odometry input (decision R17-2). Stream 1 is still sent (decision D1, 2026-12-03) for other users and the bench; TavSLAM ignores it. Revisit once Stream 4 has run on a robot.
 
 - **Addresses:** the RIO sends to `kOrinIp`, which defaults to `10.105.83.11` (a placeholder; see §8), or `127.0.0.1` in simulation. The `Spine/orinHost` Preference overrides it at robot-program startup, so a real RIO can be pointed at a PC without redeploying. The roboRIO itself is `10.105.83.2` (team 10583).
 - **Source ports:** RIO senders use ephemeral source ports, so don't filter on them. The RIO accepts Stream 2 datagrams from any source address.
@@ -35,7 +39,7 @@ The robot controller (a roboRIO 2 today; the library is also meant to run on Sys
 1. The RIO fires a hardware trigger on a DIO pin. That pulse exposes the cameras.
 2. At the same moment, the RIO records the controller timestamp of the pulse and sends it in Stream 3.
 3. On the Orin, the adapter node attaches that timestamp to the frame the pulse exposed, by an exact frame-count match (§3.1).
-4. TavSLAM fuses those frames with the Stream 1 odometry, carrying each frame's timestamp through.
+4. TavSLAM fuses those frames with the Stream 4 raw odometry, carrying each frame's timestamp through.
 5. The companion node sends the fused field pose back in Stream 2, stamped with that trigger's timestamp, copied through unchanged.
 6. The RIO feeds that pose into its pose estimator *at that timestamp* and replays its own odometry forward from there.
 
@@ -46,11 +50,11 @@ The robot controller (a roboRIO 2 today; the library is also meant to run on Sys
 ### Conventions (all streams)
 - **Byte order:** little-endian on the wire, always, on both ends. Never "native order."
 - **Field types:** every field is exactly 8 bytes, either `int64` (two's-complement) or `float64` (IEEE-754 double). Every offset is a multiple of 8 and there is no padding, header, magic number, version field or checksum.
-- **Packet identification:** a packet is identified only by the port it arrives on and its exact length.
+- **Packet identification:** a packet is identified only by the port it arrives on and its exact length. Stream 4's length depends on the module count N, which both ends take from configuration (fixed at 4 for this robot); a mismatched N shows up as a counted wrong-length datagram, never as a misparse.
 - **Parsing:** read and write each field at its absolute byte offset. In C/C++, do **not** cast a struct over the buffer; use `memcpy` per field, or a packed struct with `static_assert`s on `offsetof` and `sizeof`. In Python, use `struct` with the `<` prefix.
 
 ### Types: sequence numbers are int64; timestamps are float64 seconds
-- **Sequence numbers are `int64`:** `seq`, `packetSeq` and `triggerSeq`. Don't decode them as doubles.
+- **Sequence numbers are `int64`:** `seq`, `packetSeq` and `triggerSeq`. Don't decode them as doubles. Stream 4's `status` bitfield is an `int64` too.
 - **Timestamps are `float64` seconds, not integer microseconds or nanoseconds.** This applies to every timestamp field in every stream. Decoding a timestamp field as an `int64` produces garbage.
   - A `float64` holds a controller uptime to well under a microsecond for any realistic uptime, so precision is not a concern *as long as the value is never converted*.
 
@@ -103,6 +107,52 @@ The robot controller (a roboRIO 2 today; the library is also meant to run on Sys
 - **Expected handling:** keep a `lastSeenTriggerSeq`, starting at -1. For each packet, take the entries with `triggerSeq > lastSeenTriggerSeq`, process them oldest-first (walk from i = 4 down to i = 0), then update `lastSeenTriggerSeq`. The `-1` sentinel is rejected by this rule automatically.
 - **Coalescing:** the RIO may merge triggers under load, so one packet can carry two or more new triggers. That is expected; the table design covers it. Don't assume one new trigger per packet.
 
+### Stream 4: raw odometry, RIO → Orin, 168 + 48·N bytes (360 B for N = 4)
+
+The sensors underneath Stream 1, for the estimator's slip detection, per-module calibration and gyro scale/bias. Layout `stream4-provisional-d2845df-6.2`, as specified by TavSLAM in its handover of 2026-12-03, §2 (`docs/handover/SPINE_HANDOVER_2026-12-03.md`, kept locally and not in the public repo); provisional until TavSLAM's open questions on `NoMotionCount`, a separate `drive_current` stamp and the SystemCore IMU fields are settled. Sent on the Stream 1 thread in the same 200 Hz tick (Stream 4 first), with its own socket and its own `seq`.
+
+**N:** the offset formulas below are general for N = 1..8 (the status bitfield has 8 drive and 8 steer bits). **This robot is fixed at N = 4** (decision D3): `Config.rawModuleCount` and the companion's `raw_module_count` both reject any other value at startup.
+
+**Header:**
+| Offset | Field | Type | Meaning |
+|---|---|---|---|
+| 0 | `seq` | int64 | 0 on the first packet after robot code starts, +1 per packet sent. Skipped ticks use up no number |
+| 8 | `sample_ts` | float64 | Controller time (s) when the tick read its signals: one `SpineClock` read per tick |
+| 16 | `status` | int64 | Bitfield, below |
+
+**Per module i (base `24 + 48·i`, i = 0..N−1, YAGSL module-file order):**
+| Offset | Field | Unit | Meaning |
+|---|---|---|---|
+| +0 | `drive_pos` | rad of wheel | Cumulative, never wrapped; forward roll positive; after gear reduction and inversion; **no wheel radius, no coupling compensation** |
+| +8 | `drive_vel` | rad/s of wheel | Same conventions |
+| +16 | `drive_current` | A | Signed torque-producing current. NaN if not sampled |
+| +24 | `drive_ts` | s | Stamp of `drive_pos`; `drive_vel` and `drive_current` share it |
+| +32 | `steer` | rad | (−π, π], CCW from above, 0 = wheel rolling toward robot +x; from the absolute encoder after offset and inversion |
+| +40 | `steer_ts` | s | Stamp of `steer` |
+
+**Pigeon (base `P = 24 + 48·N`; 216 for N = 4):**
+| Offset | Field | Unit | Meaning |
+|---|---|---|---|
+| P+0, +8, +16 | `gyro_x`, `gyro_y`, `gyro_z` | rad/s | Robot frame: x forward, y left, z up, CCW positive |
+| P+24 | `gyro_ts` | s | Stamp of `gyro_z` (x and y share it) |
+| P+32, +40, +48 | `accel_x`, `accel_y`, `accel_z` | m/s² | Gravity included; send the Pigeon's value as is (no clipping: the consumer reads ±2 g as the rail) |
+| P+56 | `accel_ts` | s | Stamp of the accelerometer axes |
+| P+64 | `accum_z` | rad | Accumulated Z rotation, unwrapped |
+| P+72 | `yaw` | rad | Fused yaw, unwrapped. Fallback only |
+| P+80 | `yaw_ts` | s | Stamp of `yaw` (`accum_z` shares it) |
+
+**SystemCore IMU (base `S = P + 88`; 304 for N = 4):** `sc_gx`, `sc_gy`, `sc_gz` (rad/s), `sc_ax`, `sc_ay`, `sc_az` (m/s², gravity included), `sc_ts` (s), at S+0 … S+48. **All seven NaN** until implemented, with status bit 19 clear; the space stays reserved so adding it later changes nothing.
+
+**`status` bits (1 = good):** 0–7 drive OK for module 0–7; 8–15 steer OK for module 0–7; 16 gyro OK; 17 accel OK; 18 `accum_z`/`yaw` OK; 19 SystemCore IMU OK; 20 robot enabled; **21–63 zero**. A bit reflects the device's status code only, not the signal's age. Always send the latest values even when a bit is 0; NaN only when no value has ever existed. On an encoder reset (a position jump because the source reset), clear that module's drive bit for that tick so the consumer re-anchors.
+
+**Units:** the wire is always radians, metres and seconds; convert on the RIO (rotations × 2π, degrees × π/180, G × 9.80665).
+
+**Stamps: tick-only (decision D2, 2026-12-03).** Every `_ts` field is a controller time from `SpineClock`, and production sets **every `_ts` equal to `sample_ts`**. No vendor timestamp (Phoenix status-signal time, REV) goes on the wire, and the one-clock rule (§3) is unchanged. Whether Phoenix's clock equals the controller clock on SystemCore is **OPEN** until a clock test runs on real hardware; the per-signal `_ts` fields exist so that decision can change without a layout change. The consumer's invariants, which a sender must keep: `sample_ts` never decreases while `seq` rises; every `_ts ≤ sample_ts`; each `_ts` is non-decreasing. (Consequence noted by TavSLAM: under tick-only a re-read value with no new CAN sample looks fresh to the consumer; totals stay right, rate statistics see it as noise.)
+
+**Raw values only:** no latency compensation, averaging or filtering. Repeats are fine.
+
+The bench's `SyntheticRawOdometrySource` sends tick-only stamps by default; its opt-in `TIERED` mode (Tier 2 values and `accel_ts`/`yaw_ts` updating every second tick, still controller times) is test stimulus for the consumer's de-duplication only, never the contract.
+
 ---
 
 ## 3. Time: one clock, owned by the robot controller
@@ -121,6 +171,7 @@ This is the part most likely to be got wrong.
 - **Pose timestamps are RIO-original.** A Stream 2 timestamp is attached exactly once, upstream at the adapter node, by an exact frame-count -> trigger-table match, before TavSLAM ever sees the frame (§3.1). Nothing downstream of that lookup may touch, re-derive or round-trip it through `builtin_interfaces/Time`. Nothing on the Orin pairs anything by time, on any clock.
 - **Detecting a RIO restart.**
   - On Stream 1, the same idea with a wider window (Stream 1 runs at 200 Hz): the RIO is treated as restarted if `seq` is more than 50 behind the last one, or `seq` went back while `timestamp` went forward, or `seq` went forward while `timestamp` went back. Reset your odometry tracking. Any other `seq <= last` is a duplicate or reordered packet; drop it. The companion reports a Stream 1 restart as a `LinkEvent` only; `rioRestarts` counts Stream 3 detections, since those are what reset protocol state.
+  - Stream 4 uses exactly the Stream 1 rules on (`seq`, `sample_ts`), tracked separately. A Stream 4 restart is also a `LinkEvent` only.
   - On Stream 3, the RIO is treated as restarted if either `triggerSeq[0] < lastSeenTriggerSeq - 5` (the sequence went back further than one table, which LAN reordering can't produce), or `triggerSeq[0] <= lastSeenTriggerSeq` while `timestamp[0]` is greater than the newest timestamp seen (the sequence went back but RIO time went forward, which a reordered packet can't produce), or `triggerSeq[0] > lastSeenTriggerSeq` while `timestamp[0]` is less than the newest timestamp seen (the sequence went forward but RIO time went back: the RIO rebooted and the first packets of the new run were missed). Reset `lastSeenTriggerSeq` to -1 and discard every trigger kept from the old run. Any other packet with `triggerSeq[0] <= lastSeenTriggerSeq` is a duplicate or reordered packet and adds nothing.
   - All these tests use RIO data only; none reads an Orin clock.
 - **Synthetic stand-ins:** use the timestamps from Stream 3; never generate your own. A test node that sends Stream 2 without first receiving Stream 3 has no valid timestamp to send. The RIO's unit tests fake one as "now minus 50 ms" only because they run inside the RIO process. The repo's `SyntheticPoseNode` takes each timestamp from `spine/triggers` by exact `triggerSeq`, standing in for the adapter and TavSLAM.
@@ -139,7 +190,7 @@ RIO <--Stream 2-- companion <------------ fused_pose (FusedPose) --------------+
    int64   packet_seq            # packetSeq of the Stream 3 packet it first arrived in (logs only)
    float64 controller_timestamp  # the Stream 3 timestamp, bit-for-bit
    ```
-   It also publishes Stream 1 as `spine_interfaces/SpineOdometry` on `spine/odometry` (`seq`, `controller_timestamp` and the six motion fields, same units as §2). Neither message has a `header`, so there is no Orin receive time for anyone to pair against.
+   It also publishes Stream 1 as `spine_interfaces/SpineOdometry` on `spine/odometry` (`seq`, `controller_timestamp` and the six motion fields, same units as §2), and Stream 4 as `spine_interfaces/SpineRawOdometry` on `spine/raw_odometry` (every field of §2's Stream 4, per-module arrays `float64[4]`, `module_count` always 4, every stamp a bit-for-bit `float64`). None of these messages has a `header`, so there is no Orin receive time for anyone to pair against.
 2. **Adapter** (outside this repo) gives each camera frame its trigger's `controller_timestamp` by an exact frame-count match, and hands TavSLAM the frame plus that float64.
 3. **TavSLAM** (outside this repo) computes with that timestamp and outputs the fused pose carrying the same float64, as `spine_interfaces/FusedPose` (§3.3).
 4. **Companion** copies `FusedPose.controller_timestamp` into Stream 2 bytes 8..15 as its exact 8 bytes. It does no pairing, lookup, arrival-time estimation or tolerance window, and never reads an Orin clock for protocol time.
@@ -155,7 +206,8 @@ The adapter and TavSLAM are outside this repo, and how they work internally is t
   - A gap in `trigger_seq` means five or more Stream 3 packets in a row were lost (counted as `triggersMissed`).
   - A `trigger_seq` that goes backwards means the RIO restarted.
 - `spine/odometry` (`SpineOdometry`): every Stream 1 packet, with its controller timestamp.
-- `spine/events` (`LinkEvent`): RIO restarts, trigger gaps and decode errors.
+- `spine/raw_odometry` (`SpineRawOdometry`): every accepted Stream 4 packet (duplicates and reordered older packets dropped), with all its controller timestamps. **TavSLAM's odometry input.**
+- `spine/events` (`LinkEvent`): RIO restarts, trigger and odometry gaps, decode errors, and trigger stalls.
 
 **The companion expects:**
 - `fused_pose` (`FusedPose`, §3.3).
@@ -220,12 +272,13 @@ If there is no pose, or no good pose, nothing is sent: silence is the no-fix sig
   - Stream 1: lost samples are simply gone. Use `seq` gaps to notice.
   - Stream 3: loss is harmless unless five or more consecutive packets are lost.
   - Stream 2: a lost pose is a missed correction; nothing retries it.
+  - Stream 4: like Stream 1; `seq` gaps are counted (`rawSeqGaps`).
 - **Reordering and duplication** are possible in principle on a switched robot LAN, though rare.
   - Stream 1: order by `seq`.
   - Stream 3: the `triggerSeq > lastSeen` rule handles both.
   - Stream 2: see the ordering requirement in §4.
 - **Nothing listening:** the RIO's send sockets are unconnected, so ICMP port-unreachable errors don't come back to it. If nothing is listening on 5801 or 5803, packets are silently discarded and the RIO's send counters look healthy. You can't infer from the RIO side that the Orin is receiving.
-- **Rates are not negotiable** from the Orin side. Stream 1 is fixed at 200 Hz, and Stream 3 follows the physical trigger rate of 60 Hz.
+- **Rates are not negotiable** from the Orin side. Streams 1 and 4 are fixed at 200 Hz, and Stream 3 follows the physical trigger rate of 60 Hz.
 
 ---
 
@@ -238,6 +291,7 @@ The RIO publishes counters to NetworkTables under the `VisionLink` table, about 
 | `odomSent`, `odomSendErrors`, `odomSkipped` | Stream 1 send health |
 | `odomLateTicks` | 5 ms schedule slips |
 | `odomStaleTicks` | Ticks where no sensor value had changed |
+| `rawSent`, `rawSendErrors`, `rawSkipped`, `rawStaleTicks` | Stream 4 send health (same thread as Stream 1, so `odomLateTicks` covers both) |
 | `trigSent`, `trigSendErrors`, `trigRecorded`, `trigSeqlockRetries`, `trigLateTicks` | Stream 3 |
 | `poseRecvd` | Stream 2 poses accepted |
 | `poseDroppedSize` | Dropped for wrong length |
@@ -254,6 +308,8 @@ The bench RIO also publishes, under `SpineBench`:
 | `poseOutOfOrder` | Stream 2 poses whose timestamp was `<=` the newest one already seen. The RIO-side end-to-end check of the Orin's ordering guarantee; should stay at 0 |
 | `visionPose`, `visionPoseAgeSec`, `visionPosesSeen` | Latest Stream 2 pose as `[x, y, theta]`, controller time minus its timestamp (-1 before the first), and poses drained |
 | `odomPose` | The synthetic Stream 1 pose as `[x, y, theta]`, for side-by-side viewing |
+| `rawFault/*` | Writable Stream 4 fault injection (all off by default): `skipProbability`, `clearDriveMask`, `clearSteerMask`, `nanCurrentMask`, `stuckDriveMask`, `accelRail`, `clearImuBits`, `forceEnabled` (−1 follow the DS), and the one-shots `encoderResetModule` and `backwardStamp` (the latter deliberately breaks the stamp invariant) |
+| `pausePulser` | Writable: stops recording triggers (the bench pulser is otherwise never paused, enabled or not), to exercise the Orin's trigger stall check |
 
 ### Orin side: `Spine/Orin/*`
 
@@ -269,14 +325,16 @@ The `spine_stats` node connects to the RIO as an NT4 client (`nt_server`, with a
 | `framesUnpaired` | Frames the adapter dropped for having no matching trigger. Present only if the adapter publishes `spine/adapter_stats` |
 | `odomRecvd`, `odomSeqGaps` | Stream 1 packets received, and missing `seq` values |
 | `trigRecvd`, `triggersMissed` | Stream 3 packets received, and `triggerSeq` values never seen (5+ packets lost in a row) |
-| `decodeErrors` | Wrong-length datagrams, or a Stream 3 packet whose entries aren't consecutive and descending |
+| `decodeErrors` | Wrong-length datagrams on any stream, or a Stream 3 packet whose entries aren't consecutive and descending |
+| `rawRecvd`, `rawSeqGaps`, `rawDecodeErrors` | Stream 4 packets received, missing `seq` values, and wrong-length datagrams (also in `decodeErrors`) |
+| `trigStalls` | Trigger stall episodes: Stream 4 flowing for over 0.5 s of RIO time while the newest trigger is over 0.5 s old, or no trigger has been seen at all. RIO time only. Each episode also emits a `TRIGGER_STALL` event whose detail carries the Stream 4 enabled bit; "robot disabled" means the pulser may be gated on enable, which R17-5 forbids |
 | `sendErrors` | Stream 2 `sendto` failures |
 | `rioRestarts` | RIO restarts detected on Stream 3 (Stream 1 detections are logged as events) |
 | `statsAgeMs`, `heartbeat` | Health of the stats path itself |
 
-`spine_stats` also subscribes read-only to the RIO's `VisionLink/*`, and writes both ends side by side into rotating JSON Lines logs on the Orin (`spine_logs/`, 10 MB x 20 files by default), together with every `LinkEvent` (RIO restart, trigger gap, decode error) and NT connects and disconnects. That makes "the RIO sends fine but the Orin never receives" easy to spot afterwards. `ros_ws/scripts/pull_logs.sh` copies them to another machine (rsync over SSH). Whether that pull becomes part of the match routine, or the logs stay Orin-only, is still an **open decision**; see `ros_ws/README.md`.
+`spine_stats` also subscribes read-only to the RIO's `VisionLink/*`, and writes both ends side by side into rotating JSON Lines logs on the Orin (`spine_logs/`, 10 MB x 20 files by default), together with every `LinkEvent` (RIO restart, trigger or odometry gap, decode error, trigger stall) and NT connects and disconnects. That makes "the RIO sends fine but the Orin never receives" easy to spot afterwards. `ros_ws/scripts/pull_logs.sh` copies them to another machine (rsync over SSH). Whether that pull becomes part of the match routine, or the logs stay Orin-only, is still an **open decision**; see `ros_ws/README.md`.
 
-The companion also publishes `/diagnostics` (`diagnostic_msgs/DiagnosticArray`), WARN when a RIO stream stops, for standard ROS tooling.
+The companion also publishes `/diagnostics` (`diagnostic_msgs/DiagnosticArray`), WARN when a RIO stream (1, 3 or 4) stops or a trigger stall is active, for standard ROS tooling.
 
 ---
 
@@ -284,42 +342,57 @@ The companion also publishes `/diagnostics` (`diagnostic_msgs/DiagnosticArray`),
 
 You don't need to reproduce these, but they explain choices that constrain the protocol:
 
-- **Zero allocation, lock-free threads.** Every Spine thread on the RIO is measured at zero bytes allocated in steady state, and the hot paths take no locks. That rules out variable-length or self-describing packets: fixed-size records at fixed offsets are decoded straight from preallocated off-heap buffers. Please don't propose JSON, protobuf or variable-length framing.
+- **Zero allocation, lock-free threads.** Every Spine thread on the RIO is measured at zero bytes allocated in steady state, and the hot paths take no locks. That rules out variable-length or self-describing packets: fixed-size records at fixed offsets are decoded straight from preallocated off-heap buffers. (Stream 4's size depends on the module count, but it is fixed for a given robot's configuration, so the same holds.) Please don't propose JSON, protobuf or variable-length framing.
 - **Seqlock on the trigger table.**
   - One thread (the pulser, driven by a hardware-timer alarm) writes trigger records. The Stream 3 sender thread reads them.
   - The writer bumps a version counter to odd, writes the slot, then bumps it back to even.
   - The reader copies the table, then retries if the version was odd or changed during the copy.
   - A packet is therefore always an internally consistent snapshot: entries are consecutive, `triggerSeq` descends by exactly 1, and each timestamp belongs to its sequence number. On the Orin side, you can rely on that consistency within one packet.
-- **Periodic threads use the HAL notifier** on the same clock as the timestamps. That is why Stream 1's 5 ms cadence and its timestamps agree with each other.
+- **Periodic threads use the HAL notifier**, scheduled from `SpineClock`. On the roboRIO that is the FPGA clock, the same one the timestamps come from, which is why Stream 1's 5 ms cadence and its timestamps agree with each other. On SystemCore the same code runs, but that both share one timebase there is UNVERIFIED.
 - **Stream 2 hand-off** from the network thread to the 50 Hz main loop goes through a single-producer/single-consumer ring. That, plus the drain cadence, is why a pose can wait up to about 20 ms on the RIO before it is applied. This latency is compensated automatically, because the replay works from the timestamp, not the arrival time.
 
 ---
 
 ## 8. Status: done vs. not done
 
+**On real hardware:**
+- The RIO side of Streams 1-3 has run on a **roboRIO 2**, with the link threads at zero allocation (reported by Aiden, 2026-12-03). The details of that run (date, which coprocessor, counters) are not recorded here yet.
+- **Stream 4 has not run on hardware.** No real robot is available before 2026-12-11; everything about it below is PC simulation.
+
 **Implemented and tested on a desktop:**
-- The RIO side of all three streams:
+- The RIO side of all four streams:
   - loopback encode/decode tests;
   - a seqlock stress test under tens of millions of forced collisions;
   - zero-allocation measurement per thread;
   - a check that the odometry math matches WPILib's to 1e-9;
-  - a check that zero std-devs give gain = 1, and that the replay works.
+  - a check that zero std-devs give gain = 1, and that the replay works;
+  - Stream 4: the encoder against TavSLAM's own 11 golden datagrams byte for byte, the sender (its own port and `seq`, skipped ticks use no number), the N = 4 config check, and the allocation test with Stream 4 running.
 
 **Coprocessor side, implemented and tested on x86 (Ubuntu 26.04, ROS 2 Lyrical):**
 - `ros_ws/` (see `ros_ws/README.md`): `spine_interfaces`; `spine_link` (the companion node, a synthetic fused-pose node that plays the adapter+TavSLAM role, and ROS-free protocol / trigger-table / order-gate / pipeline code); `spine_stats` (`Spine/Orin/*` over NT4, rotating JSONL logs); `spine_bringup` (launch files, parameters).
-- gtests: golden vectors, bit-exact timestamp echo, every trigger-table case in the plan, the order gate, and the companion's withhold pipeline. pytest: the JSONL logger and the stats mapping.
-- A `launch_testing` integration test: a Python fake RIO drives the composed companion and synthetic nodes over loopback UDP, with coalesced, duplicate, reordered and lost trigger packets, a junk datagram and a robot-program restart. It checks that every Stream 2 datagram is 40 B, that every timestamp is bit-identical to a sent trigger's, that timestamps strictly increase, and that each injected fault is counted.
-- **Bench RIO** (`frc.robot.bench`): a synthetic Stream 1 source, a 60 Hz trigger pulser (DIO optional) and a Stream 2 monitor. It runs in simulation and builds for the roboRIO.
+- gtests: golden vectors (Stream 4 included), bit-exact timestamp echo, every trigger-table case in the plan, the order gate, the companion's withhold pipeline, Stream 4 length and module-count checks, and the trigger stall detector. pytest: the JSONL logger and the stats mapping.
+- A `launch_testing` integration test: a Python fake RIO drives the composed companion and synthetic nodes over loopback UDP, with coalesced, duplicate, reordered and lost trigger packets, a junk datagram and a robot-program restart, plus Stream 4 with a wrong-length datagram, a `seq` gap, a run that starts with no triggers and a trigger pause while disabled. It checks that every Stream 2 datagram is 40 B, that every timestamp is bit-identical to a sent trigger's, that timestamps strictly increase, that `spine/raw_odometry` carries Stream 4 with bit-exact stamps, and that each injected fault is counted (exactly two trigger stalls). In December 2026 the suite was also run against ROS 2 Jazzy on Ubuntu 24.04 (GCC 13) as a local stand-in; CI runs Lyrical.
+- **Bench RIO** (`frc.robot.bench`): a synthetic Stream 1 source, a synthetic Stream 4 source with fault injection, a 60 Hz trigger pulser (DIO optional; runs whether or not the robot is enabled, as R17-5 requires) and a Stream 2 monitor. It runs in simulation and builds for the roboRIO.
 - **Golden vectors** in `ros_ws/src/spine_link/test/data/spine-link-vectors.txt`, checked by both the Java and the C++ tests.
+- **Stream 4 end to end in simulation (2026-12-03, Ubuntu 24.04, ROS 2 Jazzy as a stand-in for Lyrical):** `./gradlew simulateJava` plus `bench.launch.py sim:=true` for 60 s:
+  - `Spine/Orin/rawRecvd` 12000 with `rawSeqGaps`, `rawDecodeErrors` and `decodeErrors` at 0;
+  - `VisionLink/rawSendErrors` and `rawSkipped` at 0;
+  - Streams 1-3 unchanged (`poseDropped*` and `SpineBench/poseOutOfOrder` at 0);
+  - the link threads' allocation gauges flat after warm-up.
+  - Setting `SpineBench/pausePulser` produced exactly one `trigStalls` and a `TRIGGER_STALL` event ("robot disabled: the pulser may be gated on enable"); triggers resumed when it was cleared.
 - **End to end in simulation (2026-09-29):** `./gradlew simulateJava` plus `bench.launch.py sim:=true` for about 45 s: `VisionLink/poseRecvd` 1172 with every `poseDropped*` counter at 0, `SpineBench/poseOutOfOrder` 0, and `Spine/Orin/*` visible in NT. The link threads' allocation gauges stayed flat after startup.
 
 **Bench workflows (PC as a fake coprocessor):**
 - **Sim:** run `./gradlew simulateJava` (Orin host `127.0.0.1`) alongside `source ros_ws/scripts/env.sh && ros2 launch spine_bringup bench.launch.py sim:=true`. Under WSL2, `networkingMode=mirrored` is required, and `env.sh` switches Fast DDS to shared memory because WSL2 doesn't deliver DDS discovery multicast.
 - **Real RIO:** deploy the bench build, set the `Spine/orinHost` Preference to the PC's IP, restart the robot code, and run `bench.launch.py` on the PC (defaults to the RIO at 10.105.83.2).
-- **Healthy link:** `VisionLink/poseRecvd` climbs; `poseDroppedSize`, `poseDroppedStale` and the bench's `poseOutOfOrder` stay at 0; `Spine/Orin/*` is visible in NT. With the synthetic node's default latency jitter, `Spine/Orin/withheldOutOfOrder` climbs too; that is the order gate working.
+- **Healthy link:** `VisionLink/poseRecvd` climbs; `poseDroppedSize`, `poseDroppedStale` and the bench's `poseOutOfOrder` stay at 0; `VisionLink/rawSent` and `Spine/Orin/rawRecvd` climb with `rawDecodeErrors` and `trigStalls` at 0; `Spine/Orin/*` is visible in NT. With the synthetic node's default latency jitter, `Spine/Orin/withheldOutOfOrder` climbs too; that is the order gate working.
+- **On-robot acceptance for the production pulser (R17-5):** disable the robot and confirm `VisionLink/trigRecorded` keeps climbing and `Spine/Orin/trigStalls` stays at 0. A `TRIGGER_STALL` event that says "robot disabled" means the pulser is gated on enable.
 
 **Not done or unverified:**
-- **Never run on a real roboRIO or Orin.** 200 Hz timing, CAN bus load, trigger pulse timing and the JVM allocation behaviour on the roboRIO are all unmeasured. The Isaac ROS container path (`setup_host.sh --isaac`: Ubuntu 24.04 with NVIDIA's Lyrical build) and the `--plain` Docker path are written but unexercised.
+- **Never run on an Orin**, and Stream 4 never on any real controller. CAN bus load with Stream 4's signals, `sample_ts` and trigger jitter, and trigger pulse timing are unmeasured. The Isaac ROS container path (`setup_host.sh --isaac`: Ubuntu 24.04 with NVIDIA's Lyrical build) and the `--plain` Docker path are written but unexercised.
+- **SystemCore:** the code targets the roboRIO today (the build deploys to a `RoboRIO` target), and the robot stays on a roboRIO 2 for now. Statements here about the clock (FPGA time, reset near 0 on reboot, the notifier's timebase) are roboRIO facts; their SystemCore equivalents are unverified.
+- **Production Stream 4 sampler:** lives in the robot project. A vendor-neutral reference and per-vendor notes (Kraken X60, Spark Max/NEO, CANcoder or Thrifty magnetic encoder, Pigeon 2, via YAGSL/YAMS handles) are planned for this repo.
+- **Phoenix clock vs. controller clock (O-1):** OPEN until a clock test runs on SystemCore. Stream 4 stays tick-only until then (§2).
 - **Adapter and TavSLAM:** outside this repo. The interface to them is §3.2.
 - **Orin address:** `kOrinIp = 10.105.83.11` is a placeholder. The Orin must be given that static address, or the constant (or the `Spine/orinHost` Preference) changed.
 - **Trigger wiring:** `kTriggerDioChannel` is disabled (-1) on the bench until the cameras are wired. The 100 µs pulse width has not been checked against the cameras' minimum.

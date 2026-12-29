@@ -1,4 +1,4 @@
-from spine_interfaces.msg import LinkStats
+from spine_interfaces.msg import LinkEvent, LinkStats
 from spine_stats.node import ORIN_COUNTERS, stats_to_dict
 
 
@@ -17,4 +17,11 @@ def test_stats_to_dict_uses_doc_names():
     assert d['withheldOutOfOrder'] == 2
     assert set(d) >= {'posesSent', 'withheldNoFix', 'withheldStale', 'withheldBadTimestamp',
                       'odomRecvd', 'odomSeqGaps', 'trigRecvd', 'triggersMissed',
-                      'decodeErrors', 'sendErrors', 'rioRestarts'}
+                      'decodeErrors', 'sendErrors', 'rioRestarts',
+                      'rawRecvd', 'rawSeqGaps', 'rawDecodeErrors', 'trigStalls'}
+
+
+def test_every_link_event_kind_has_a_name():
+    from spine_stats.node import EVENT_KINDS
+    kinds = {v for k, v in vars(LinkEvent).items() if k.isupper() and isinstance(v, int)}
+    assert kinds == set(EVENT_KINDS)

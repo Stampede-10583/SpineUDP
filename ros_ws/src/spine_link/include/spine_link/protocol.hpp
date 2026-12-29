@@ -68,16 +68,94 @@ constexpr std::size_t trig_off_timestamp(std::size_t i)
   return kTrigEntryBase + i * kTrigEntryStride + 8;
 }
 
+// ------------------------------------------------------------------------------------------
+// Stream 4 - raw odometry (RIO -> Orin), 168 + 48*N bytes
+//
+// The offset functions are general (N = 1..8, the range the status bitfield can describe), so the
+// shared golden vectors can test any N. This robot is fixed at kRawRobotModuleCount = 4 (360 B);
+// the companion rejects any other count at startup.
+// ------------------------------------------------------------------------------------------
+inline constexpr std::size_t kRawMaxModules = 8;
+inline constexpr std::size_t kRawRobotModuleCount = 4;
+inline constexpr std::size_t kRawHeaderSize = 24;
+inline constexpr std::size_t kRawModuleStride = 48;
+inline constexpr std::size_t kRawPigeonSize = 88;
+inline constexpr std::size_t kRawScImuSize = 56;
+
+inline constexpr std::size_t kRawOffSeq = 0;
+inline constexpr std::size_t kRawOffSampleTs = 8;
+inline constexpr std::size_t kRawOffStatus = 16;
+
+// Within module block i (relative to raw_off_module(i)).
+inline constexpr std::size_t kRawModDrivePos = 0;
+inline constexpr std::size_t kRawModDriveVel = 8;
+inline constexpr std::size_t kRawModDriveCurrent = 16;
+inline constexpr std::size_t kRawModDriveTs = 24;
+inline constexpr std::size_t kRawModSteer = 32;
+inline constexpr std::size_t kRawModSteerTs = 40;
+
+// Within the Pigeon block (relative to raw_off_pigeon(n)).
+inline constexpr std::size_t kRawPigGyroX = 0;
+inline constexpr std::size_t kRawPigGyroY = 8;
+inline constexpr std::size_t kRawPigGyroZ = 16;
+inline constexpr std::size_t kRawPigGyroTs = 24;
+inline constexpr std::size_t kRawPigAccelX = 32;
+inline constexpr std::size_t kRawPigAccelY = 40;
+inline constexpr std::size_t kRawPigAccelZ = 48;
+inline constexpr std::size_t kRawPigAccelTs = 56;
+inline constexpr std::size_t kRawPigAccumZ = 64;
+inline constexpr std::size_t kRawPigYaw = 72;
+inline constexpr std::size_t kRawPigYawTs = 80;
+
+// Within the SystemCore IMU block (relative to raw_off_scimu(n)).
+inline constexpr std::size_t kRawScGx = 0;
+inline constexpr std::size_t kRawScGy = 8;
+inline constexpr std::size_t kRawScGz = 16;
+inline constexpr std::size_t kRawScAx = 24;
+inline constexpr std::size_t kRawScAy = 32;
+inline constexpr std::size_t kRawScAz = 40;
+inline constexpr std::size_t kRawScTs = 48;
+
+// status bits (1 = good). Bits 0-7: drive OK per module; 8-15: steer OK per module.
+constexpr std::int64_t raw_status_drive_ok(std::size_t i) {return std::int64_t{1} << i;}
+constexpr std::int64_t raw_status_steer_ok(std::size_t i) {return std::int64_t{1} << (8 + i);}
+inline constexpr std::int64_t kRawStatusGyroOk = std::int64_t{1} << 16;
+inline constexpr std::int64_t kRawStatusAccelOk = std::int64_t{1} << 17;
+inline constexpr std::int64_t kRawStatusYawOk = std::int64_t{1} << 18;
+inline constexpr std::int64_t kRawStatusScImuOk = std::int64_t{1} << 19;
+inline constexpr std::int64_t kRawStatusEnabled = std::int64_t{1} << 20;
+
+constexpr std::size_t raw_size(std::size_t n)
+{
+  return kRawHeaderSize + kRawModuleStride * n + kRawPigeonSize + kRawScImuSize;
+}
+constexpr std::size_t raw_off_module(std::size_t i) {return kRawHeaderSize + kRawModuleStride * i;}
+constexpr std::size_t raw_off_pigeon(std::size_t n) {return kRawHeaderSize + kRawModuleStride * n;}
+constexpr std::size_t raw_off_scimu(std::size_t n) {return raw_off_pigeon(n) + kRawPigeonSize;}
+constexpr bool raw_module_count_ok(std::size_t n) {return n >= 1 && n <= kRawMaxModules;}
+// What the companion accepts as its configured module count: exactly this robot's 4 (decision D3).
+constexpr bool raw_robot_module_count_ok(std::int64_t n)
+{
+  return n == static_cast<std::int64_t>(kRawRobotModuleCount);
+}
+
 // Default ports (docs/spine-link.md section 1).
 inline constexpr std::uint16_t kOdometryPort = 5801;
 inline constexpr std::uint16_t kVisionPosePort = 5802;
 inline constexpr std::uint16_t kTriggerTablePort = 5803;
+inline constexpr std::uint16_t kRawOdometryPort = 5804;
 
 static_assert(kOdomOffOmega + 8 == kOdomSize);
 static_assert(kPoseOffTheta + 8 == kPoseSize);
 static_assert(kTrigSize == 88);
 static_assert(trig_off_timestamp(kTrigEntryCount - 1) + 8 == kTrigSize);
 static_assert(kOdomSize % 8 == 0 && kPoseSize % 8 == 0 && kTrigSize % 8 == 0);
+static_assert(raw_size(1) == 216 && raw_size(4) == 360 && raw_size(8) == 552);
+static_assert(raw_off_pigeon(4) == 216 && raw_off_scimu(4) == 304);
+static_assert(raw_off_module(3) + kRawModSteerTs + 8 == raw_off_pigeon(4));
+static_assert(raw_off_pigeon(4) + kRawPigYawTs + 8 == raw_off_scimu(4));
+static_assert(raw_off_scimu(4) + kRawScTs + 8 == raw_size(4));
+static_assert(kRawStatusEnabled == (std::int64_t{1} << 20) && raw_status_steer_ok(7) == (1 << 15));
 
 // ------------------------------------------------------------------------------------------
 // Little-endian field access, independent of host byte order
@@ -154,6 +232,27 @@ struct TriggerPacket
   std::array<TriggerEntry, kTrigEntryCount> entries{};  // entries[0] is the most recent
 };
 
+// One Stream 4 packet. Per-module arrays are sized for the layout's maximum; only the first n
+// (the module count the packet was decoded or is encoded with) are meaningful.
+struct RawOdometryPacket
+{
+  using Modules = std::array<double, kRawMaxModules>;
+
+  std::int64_t seq = 0;
+  double sample_ts = 0.0;
+  std::int64_t status = 0;
+  Modules drive_pos{};
+  Modules drive_vel{};
+  Modules drive_current{};
+  Modules drive_ts{};
+  Modules steer{};
+  Modules steer_ts{};
+  double gyro_x = 0.0, gyro_y = 0.0, gyro_z = 0.0, gyro_ts = 0.0;
+  double accel_x = 0.0, accel_y = 0.0, accel_z = 0.0, accel_ts = 0.0;
+  double accum_z = 0.0, yaw = 0.0, yaw_ts = 0.0;
+  double sc_gx = 0.0, sc_gy = 0.0, sc_gz = 0.0, sc_ax = 0.0, sc_ay = 0.0, sc_az = 0.0, sc_ts = 0.0;
+};
+
 // Decoders return nullopt unless the datagram is exactly the stream's size.
 inline std::optional<OdometryPacket> decode_odometry(const std::uint8_t * d, std::size_t len)
 {
@@ -198,6 +297,91 @@ inline std::optional<TriggerPacket> decode_trigger(const std::uint8_t * d, std::
     p.entries[i].timestamp = load_le_f64(d + trig_off_timestamp(i));
   }
   return p;
+}
+
+// Returns nullopt unless 1 <= n <= kRawMaxModules and the datagram is exactly raw_size(n).
+// Fields are copied as their raw bits; status passes through untouched (reserved bits included).
+inline std::optional<RawOdometryPacket> decode_raw_odometry(
+  const std::uint8_t * d, std::size_t len, std::size_t n)
+{
+  if (!raw_module_count_ok(n) || len != raw_size(n)) {
+    return std::nullopt;
+  }
+  RawOdometryPacket p;
+  p.seq = load_le_i64(d + kRawOffSeq);
+  p.sample_ts = load_le_f64(d + kRawOffSampleTs);
+  p.status = load_le_i64(d + kRawOffStatus);
+  for (std::size_t i = 0; i < n; ++i) {
+    const std::uint8_t * m = d + raw_off_module(i);
+    p.drive_pos[i] = load_le_f64(m + kRawModDrivePos);
+    p.drive_vel[i] = load_le_f64(m + kRawModDriveVel);
+    p.drive_current[i] = load_le_f64(m + kRawModDriveCurrent);
+    p.drive_ts[i] = load_le_f64(m + kRawModDriveTs);
+    p.steer[i] = load_le_f64(m + kRawModSteer);
+    p.steer_ts[i] = load_le_f64(m + kRawModSteerTs);
+  }
+  const std::uint8_t * g = d + raw_off_pigeon(n);
+  p.gyro_x = load_le_f64(g + kRawPigGyroX);
+  p.gyro_y = load_le_f64(g + kRawPigGyroY);
+  p.gyro_z = load_le_f64(g + kRawPigGyroZ);
+  p.gyro_ts = load_le_f64(g + kRawPigGyroTs);
+  p.accel_x = load_le_f64(g + kRawPigAccelX);
+  p.accel_y = load_le_f64(g + kRawPigAccelY);
+  p.accel_z = load_le_f64(g + kRawPigAccelZ);
+  p.accel_ts = load_le_f64(g + kRawPigAccelTs);
+  p.accum_z = load_le_f64(g + kRawPigAccumZ);
+  p.yaw = load_le_f64(g + kRawPigYaw);
+  p.yaw_ts = load_le_f64(g + kRawPigYawTs);
+  const std::uint8_t * c = d + raw_off_scimu(n);
+  p.sc_gx = load_le_f64(c + kRawScGx);
+  p.sc_gy = load_le_f64(c + kRawScGy);
+  p.sc_gz = load_le_f64(c + kRawScGz);
+  p.sc_ax = load_le_f64(c + kRawScAx);
+  p.sc_ay = load_le_f64(c + kRawScAy);
+  p.sc_az = load_le_f64(c + kRawScAz);
+  p.sc_ts = load_le_f64(c + kRawScTs);
+  return p;
+}
+
+// Writes raw_size(n) bytes. Returns false (writing nothing) unless 1 <= n <= kRawMaxModules.
+inline bool encode_raw_odometry(std::uint8_t * d, const RawOdometryPacket & p, std::size_t n)
+{
+  if (!raw_module_count_ok(n)) {
+    return false;
+  }
+  store_le_i64(d + kRawOffSeq, p.seq);
+  store_le_f64(d + kRawOffSampleTs, p.sample_ts);
+  store_le_i64(d + kRawOffStatus, p.status);
+  for (std::size_t i = 0; i < n; ++i) {
+    std::uint8_t * m = d + raw_off_module(i);
+    store_le_f64(m + kRawModDrivePos, p.drive_pos[i]);
+    store_le_f64(m + kRawModDriveVel, p.drive_vel[i]);
+    store_le_f64(m + kRawModDriveCurrent, p.drive_current[i]);
+    store_le_f64(m + kRawModDriveTs, p.drive_ts[i]);
+    store_le_f64(m + kRawModSteer, p.steer[i]);
+    store_le_f64(m + kRawModSteerTs, p.steer_ts[i]);
+  }
+  std::uint8_t * g = d + raw_off_pigeon(n);
+  store_le_f64(g + kRawPigGyroX, p.gyro_x);
+  store_le_f64(g + kRawPigGyroY, p.gyro_y);
+  store_le_f64(g + kRawPigGyroZ, p.gyro_z);
+  store_le_f64(g + kRawPigGyroTs, p.gyro_ts);
+  store_le_f64(g + kRawPigAccelX, p.accel_x);
+  store_le_f64(g + kRawPigAccelY, p.accel_y);
+  store_le_f64(g + kRawPigAccelZ, p.accel_z);
+  store_le_f64(g + kRawPigAccelTs, p.accel_ts);
+  store_le_f64(g + kRawPigAccumZ, p.accum_z);
+  store_le_f64(g + kRawPigYaw, p.yaw);
+  store_le_f64(g + kRawPigYawTs, p.yaw_ts);
+  std::uint8_t * c = d + raw_off_scimu(n);
+  store_le_f64(c + kRawScGx, p.sc_gx);
+  store_le_f64(c + kRawScGy, p.sc_gy);
+  store_le_f64(c + kRawScGz, p.sc_gz);
+  store_le_f64(c + kRawScAx, p.sc_ax);
+  store_le_f64(c + kRawScAy, p.sc_ay);
+  store_le_f64(c + kRawScAz, p.sc_az);
+  store_le_f64(c + kRawScTs, p.sc_ts);
+  return true;
 }
 
 inline void encode_odometry(std::uint8_t * d, const OdometryPacket & p)

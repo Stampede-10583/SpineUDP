@@ -29,13 +29,16 @@ import java.util.function.ObjIntConsumer;
 /**
  * The robot-controller end of the controller&harr;Orin vision link, gathered into one file.
  *
- * <p>Three independent UDP streams, each with its own socket and port:
+ * <p>Four independent UDP streams, each with its own socket and port:
  *
  * <ul>
  *   <li>{@link OdometrySender} &mdash; Stream 1, swerve odometry, controller &rarr; Orin, 64 B.
  *   <li>{@link VisionPoseReceiver} &mdash; Stream 2, fused vision poses, Orin &rarr; controller, 40 B.
  *   <li>{@link TriggerTableSender} &mdash; Stream 3, camera trigger table, controller &rarr; Orin, 88
  *       B.
+ *   <li>{@link OdometrySender} (optional second source) &mdash; Stream 4, raw per-module and IMU
+ *       sensor data, controller &rarr; Orin, {@code 168 + 48 * N} B (360 B for this robot's four
+ *       modules).
  * </ul>
  *
  * <h2>Rules this library holds itself to</h2>
@@ -79,6 +82,9 @@ public final class SpineUDP {
    * @param visionMaxAgeSeconds Stream 2 poses older than this are dropped and counted
    * @param statsPublishPeriodSeconds how often each stream republishes its counters
    * @param statsTable NetworkTables table the counters are published under
+   * @param rawOdometryPort Stream 4 destination port on the Orin
+   * @param rawModuleCount swerve modules carried in Stream 4; must be {@link
+   *     VisionLinkProtocol#RAW_ROBOT_MODULE_COUNT}
    */
   public record Config(
       String orinHost,
@@ -90,7 +96,12 @@ public final class SpineUDP {
       int visionSocketRcvBufBytes,
       double visionMaxAgeSeconds,
       double statsPublishPeriodSeconds,
-      String statsTable) {
+      String statsTable,
+      int rawOdometryPort,
+      int rawModuleCount) {
+    /** Default Stream 4 port, used by the ten-argument constructor. */
+    public static final int DEFAULT_RAW_ODOMETRY_PORT = 5804;
+
     /** Validates the configuration. */
     public Config {
       if (odometryRateHz <= 0) {
@@ -103,6 +114,60 @@ public final class SpineUDP {
       if (!(visionMaxAgeSeconds > 0) || !(statsPublishPeriodSeconds > 0)) {
         throw new IllegalArgumentException("periods and ages must be positive");
       }
+      if (rawOdometryPort <= 0 || rawOdometryPort > 65535) {
+        throw new IllegalArgumentException("rawOdometryPort out of range: " + rawOdometryPort);
+      }
+      if (rawModuleCount != VisionLinkProtocol.RAW_ROBOT_MODULE_COUNT) {
+        throw new IllegalArgumentException(
+            "rawModuleCount must be "
+                + VisionLinkProtocol.RAW_ROBOT_MODULE_COUNT
+                + " for this robot, got "
+                + rawModuleCount);
+      }
+    }
+
+    /**
+     * The configuration as it was before Stream 4, kept so existing callers compile unchanged.
+     * Stream 4 gets {@link #DEFAULT_RAW_ODOMETRY_PORT} and {@link
+     * VisionLinkProtocol#RAW_ROBOT_MODULE_COUNT} modules; it is only sent if a {@link
+     * RawOdometrySource} is passed to {@link OdometrySender#start(OdometrySource,
+     * RawOdometrySource)}.
+     *
+     * @param orinHost Orin address for Streams 1, 3 and 4
+     * @param odometryPort Stream 1 destination port on the Orin
+     * @param visionPosePort Stream 2 port bound on this controller
+     * @param triggerTablePort Stream 3 destination port on the Orin
+     * @param odometryRateHz Stream 1 and 4 send rate
+     * @param visionRingSize Stream 2 ring capacity in packets; a power of two
+     * @param visionSocketRcvBufBytes Stream 2 socket receive buffer size
+     * @param visionMaxAgeSeconds Stream 2 poses older than this are dropped and counted
+     * @param statsPublishPeriodSeconds how often each stream republishes its counters
+     * @param statsTable NetworkTables table the counters are published under
+     */
+    public Config(
+        String orinHost,
+        int odometryPort,
+        int visionPosePort,
+        int triggerTablePort,
+        int odometryRateHz,
+        int visionRingSize,
+        int visionSocketRcvBufBytes,
+        double visionMaxAgeSeconds,
+        double statsPublishPeriodSeconds,
+        String statsTable) {
+      this(
+          orinHost,
+          odometryPort,
+          visionPosePort,
+          triggerTablePort,
+          odometryRateHz,
+          visionRingSize,
+          visionSocketRcvBufBytes,
+          visionMaxAgeSeconds,
+          statsPublishPeriodSeconds,
+          statsTable,
+          DEFAULT_RAW_ODOMETRY_PORT,
+          VisionLinkProtocol.RAW_ROBOT_MODULE_COUNT);
     }
   }
 
@@ -209,6 +274,39 @@ public final class SpineUDP {
    * again in the next packet. TCP was considered and rejected: its retransmission plus strict
    * in-order delivery head-of-line-blocks every later packet until a lost one is resent, which for a
    * periodic time-critical signal is worse than occasionally losing one sample.
+   *
+   * <h2>Stream 4 &mdash; Raw Odometry (controller &rarr; Orin, 200 Hz, 168 + 48*N bytes)</h2>
+   *
+   * <p>The sensors underneath Stream 1: per-module drive and steer, the Pigeon, and an optional
+   * SystemCore IMU block. N is the module count; the offset functions below are general (N = 1..8),
+   * but this robot is fixed at {@link #RAW_ROBOT_MODULE_COUNT} = 4, so 360 bytes.
+   *
+   * <pre>
+   *   0                 seq            long
+   *   8                 sample_ts      double   SpineClock when the tick read its signals
+   *  16                 status         long     bitfield, RAW_STATUS_*
+   *  24 + 48*i  +0      drive_pos      double   rad of wheel, cumulative     (i = 0..N-1)
+   *             +8      drive_vel      double   rad/s of wheel
+   *             +16     drive_current  double   A, torque-producing
+   *             +24     drive_ts       double   s, stamp of drive_pos (drive_vel, drive_current share it)
+   *             +32     steer          double   rad, (-pi, pi], CCW from above
+   *             +40     steer_ts       double   s
+   *  P = 24 + 48*N
+   *  P  +0,+8,+16       gyro_x/y/z     double   rad/s, robot frame
+   *  P  +24             gyro_ts        double   s, stamp of gyro_z
+   *  P  +32,+40,+48     accel_x/y/z    double   m/s^2, gravity included
+   *  P  +56             accel_ts       double   s
+   *  P  +64             accum_z        double   rad, unwrapped
+   *  P  +72             yaw            double   rad, unwrapped; fallback only
+   *  P  +80             yaw_ts         double   s (accum_z shares it)
+   *  S = P + 88
+   *  S  +0..+40         sc_gx/gy/gz/ax/ay/az  double   SystemCore IMU; NaN when not implemented
+   *  S  +48             sc_ts          double   s
+   * </pre>
+   *
+   * <p><b>Stamps are tick-only</b> (decision of 2026-12-03): every {@code _ts} field is a {@link
+   * SpineClock} time, and production sets each one to {@code sample_ts}. No vendor (Phoenix, REV)
+   * timestamp goes on the wire. The encoder below writes whatever the source filled, verbatim.
    */
   public static final class VisionLinkProtocol {
     /** Wire byte order for all three streams. Hardcoded on both ends; never "native order." */
@@ -282,6 +380,129 @@ public final class SpineUDP {
     }
 
     // -----------------------------------------------------------------------------------------
+    // Stream 4 - Raw Odometry (controller -> Orin)
+    // -----------------------------------------------------------------------------------------
+
+    /** Most modules the layout can describe (status has 8 drive and 8 steer bits). */
+    public static final int RAW_MAX_MODULES = 8;
+
+    /** Modules this robot carries in Stream 4. Both ends reject any other count at startup. */
+    public static final int RAW_ROBOT_MODULE_COUNT = 4;
+
+    public static final int RAW_HEADER_SIZE = 24;
+    public static final int RAW_MODULE_STRIDE = 48;
+    public static final int RAW_PIGEON_SIZE = 88;
+    public static final int RAW_SCIMU_SIZE = 56;
+
+    public static final int RAW_OFF_SEQ = 0;
+    public static final int RAW_OFF_SAMPLE_TS = 8;
+    public static final int RAW_OFF_STATUS = 16;
+
+    // Within module block i, relative to rawOffModule(i).
+    public static final int RAW_MOD_DRIVE_POS = 0;
+    public static final int RAW_MOD_DRIVE_VEL = 8;
+    public static final int RAW_MOD_DRIVE_CURRENT = 16;
+    public static final int RAW_MOD_DRIVE_TS = 24;
+    public static final int RAW_MOD_STEER = 32;
+    public static final int RAW_MOD_STEER_TS = 40;
+
+    // Within the Pigeon block, relative to rawOffPigeon(n).
+    public static final int RAW_PIG_GYRO_X = 0;
+    public static final int RAW_PIG_GYRO_Y = 8;
+    public static final int RAW_PIG_GYRO_Z = 16;
+    public static final int RAW_PIG_GYRO_TS = 24;
+    public static final int RAW_PIG_ACCEL_X = 32;
+    public static final int RAW_PIG_ACCEL_Y = 40;
+    public static final int RAW_PIG_ACCEL_Z = 48;
+    public static final int RAW_PIG_ACCEL_TS = 56;
+    public static final int RAW_PIG_ACCUM_Z = 64;
+    public static final int RAW_PIG_YAW = 72;
+    public static final int RAW_PIG_YAW_TS = 80;
+
+    // Within the SystemCore IMU block, relative to rawOffScImu(n).
+    public static final int RAW_SC_GX = 0;
+    public static final int RAW_SC_GY = 8;
+    public static final int RAW_SC_GZ = 16;
+    public static final int RAW_SC_AX = 24;
+    public static final int RAW_SC_AY = 32;
+    public static final int RAW_SC_AZ = 40;
+    public static final int RAW_SC_TS = 48;
+
+    // status bits (1 = good). Bits 0-7 drive OK per module, 8-15 steer OK per module.
+    public static final long RAW_STATUS_GYRO_OK = 1L << 16;
+    public static final long RAW_STATUS_ACCEL_OK = 1L << 17;
+    public static final long RAW_STATUS_YAW_OK = 1L << 18;
+    public static final long RAW_STATUS_SCIMU_OK = 1L << 19;
+    public static final long RAW_STATUS_ENABLED = 1L << 20;
+
+    /** Bits 21-63. Real sources keep these zero; the encoder passes status through untouched. */
+    public static final long RAW_STATUS_RESERVED_MASK = -1L << 21;
+
+    /**
+     * Returns the status bit meaning "module {@code i}'s drive signals are OK".
+     *
+     * @param i module index, 0 through {@link #RAW_MAX_MODULES} - 1
+     * @return the bit
+     */
+    public static long rawStatusDriveOk(int i) {
+      return 1L << i;
+    }
+
+    /**
+     * Returns the status bit meaning "module {@code i}'s steer signal is OK".
+     *
+     * @param i module index, 0 through {@link #RAW_MAX_MODULES} - 1
+     * @return the bit
+     */
+    public static long rawStatusSteerOk(int i) {
+      return 1L << (8 + i);
+    }
+
+    /**
+     * Returns the size of a Stream 4 packet for {@code n} modules: {@code 168 + 48 * n}.
+     *
+     * @param n module count, 1 through {@link #RAW_MAX_MODULES}
+     * @return the packet size in bytes
+     * @throws IllegalArgumentException if {@code n} is out of range
+     */
+    public static int rawSize(int n) {
+      if (n < 1 || n > RAW_MAX_MODULES) {
+        throw new IllegalArgumentException("module count must be 1.." + RAW_MAX_MODULES + ", got " + n);
+      }
+      return RAW_HEADER_SIZE + RAW_MODULE_STRIDE * n + RAW_PIGEON_SIZE + RAW_SCIMU_SIZE;
+    }
+
+    /**
+     * Returns the byte offset of module {@code i}'s block: {@code 24 + 48 * i}.
+     *
+     * @param i module index
+     * @return the byte offset within a Stream 4 packet
+     */
+    public static int rawOffModule(int i) {
+      return RAW_HEADER_SIZE + RAW_MODULE_STRIDE * i;
+    }
+
+    /**
+     * Returns the byte offset of the Pigeon block for {@code n} modules: {@code 24 + 48 * n}.
+     *
+     * @param n module count
+     * @return the byte offset within a Stream 4 packet
+     */
+    public static int rawOffPigeon(int n) {
+      return RAW_HEADER_SIZE + RAW_MODULE_STRIDE * n;
+    }
+
+    /**
+     * Returns the byte offset of the SystemCore IMU block for {@code n} modules.
+     *
+     * @param n module count
+     * @return the byte offset within a Stream 4 packet
+     */
+    public static int rawOffScImu(int n) {
+      return rawOffPigeon(n) + RAW_PIGEON_SIZE;
+    }
+
+    // -----------------------------------------------------------------------------------------
     // Encoders - absolute indexed access only, so the caller's buffer position and limit are never
     // disturbed and one buffer can back many packet slots.
     // -----------------------------------------------------------------------------------------
@@ -342,6 +563,56 @@ public final class SpineUDP {
       dst.putDouble(base + POSE_OFF_X, x);
       dst.putDouble(base + POSE_OFF_Y, y);
       dst.putDouble(base + POSE_OFF_THETA, theta);
+    }
+
+    /**
+     * Writes a Stream 4 raw-odometry packet for {@code s.moduleCount()} modules into {@code dst}
+     * starting at {@code base}.
+     *
+     * <p>Every field is written exactly as the sample holds it, {@code status} included: no masking
+     * of reserved bits, no NaN substitution, no clamping. Keeping reserved bits zero and filling
+     * NaN for signals that never existed is the source's job.
+     *
+     * @param dst destination buffer, which must already be in {@link #ORDER} and hold {@link
+     *     #rawSize(int)} bytes from {@code base}
+     * @param base byte offset of the start of the packet within {@code dst}
+     * @param seq monotonically increasing packet sequence number
+     * @param s the sample to encode
+     */
+    public static void encodeRawOdometry(ByteBuffer dst, int base, long seq, RawOdometrySample s) {
+      final int n = s.moduleCount();
+      dst.putLong(base + RAW_OFF_SEQ, seq);
+      dst.putDouble(base + RAW_OFF_SAMPLE_TS, s.sampleTs);
+      dst.putLong(base + RAW_OFF_STATUS, s.status);
+      for (int i = 0; i < n; i++) {
+        int m = base + rawOffModule(i);
+        dst.putDouble(m + RAW_MOD_DRIVE_POS, s.drivePos[i]);
+        dst.putDouble(m + RAW_MOD_DRIVE_VEL, s.driveVel[i]);
+        dst.putDouble(m + RAW_MOD_DRIVE_CURRENT, s.driveCurrent[i]);
+        dst.putDouble(m + RAW_MOD_DRIVE_TS, s.driveTs[i]);
+        dst.putDouble(m + RAW_MOD_STEER, s.steer[i]);
+        dst.putDouble(m + RAW_MOD_STEER_TS, s.steerTs[i]);
+      }
+      int p = base + rawOffPigeon(n);
+      dst.putDouble(p + RAW_PIG_GYRO_X, s.gyroX);
+      dst.putDouble(p + RAW_PIG_GYRO_Y, s.gyroY);
+      dst.putDouble(p + RAW_PIG_GYRO_Z, s.gyroZ);
+      dst.putDouble(p + RAW_PIG_GYRO_TS, s.gyroTs);
+      dst.putDouble(p + RAW_PIG_ACCEL_X, s.accelX);
+      dst.putDouble(p + RAW_PIG_ACCEL_Y, s.accelY);
+      dst.putDouble(p + RAW_PIG_ACCEL_Z, s.accelZ);
+      dst.putDouble(p + RAW_PIG_ACCEL_TS, s.accelTs);
+      dst.putDouble(p + RAW_PIG_ACCUM_Z, s.accumZ);
+      dst.putDouble(p + RAW_PIG_YAW, s.yaw);
+      dst.putDouble(p + RAW_PIG_YAW_TS, s.yawTs);
+      int c = base + rawOffScImu(n);
+      dst.putDouble(c + RAW_SC_GX, s.scGx);
+      dst.putDouble(c + RAW_SC_GY, s.scGy);
+      dst.putDouble(c + RAW_SC_GZ, s.scGz);
+      dst.putDouble(c + RAW_SC_AX, s.scAx);
+      dst.putDouble(c + RAW_SC_AY, s.scAy);
+      dst.putDouble(c + RAW_SC_AZ, s.scAz);
+      dst.putDouble(c + RAW_SC_TS, s.scTs);
     }
 
     /**
@@ -765,6 +1036,173 @@ public final class SpineUDP {
   }
 
   // ===========================================================================================
+  // RawOdometrySample
+  // ===========================================================================================
+
+  /**
+   * Mutable carrier for one Stream 4 raw-odometry sample, all primitives and preallocated arrays.
+   *
+   * <p>{@link OdometrySender} keeps exactly one instance and the source refills it every tick, so
+   * nothing is allocated in the steady state. Only the odometry thread touches it.
+   *
+   * <p>Units are the wire's: radians, metres, seconds. Every field starts as NaN ("no value has
+   * ever existed") and {@code status} as 0; a source overwrites what it has and leaves the rest. In
+   * particular a source without a SystemCore IMU leaves that block NaN with its status bit clear.
+   *
+   * <p>Every {@code _ts} field is a {@link SpineClock} time. Under the current tick-only rule a
+   * production source sets each one to {@link #sampleTs}.
+   */
+  public static final class RawOdometrySample {
+    private final int m_moduleCount;
+
+    /** {@link SpineClock} time at which the tick read its signals, in seconds. */
+    public double sampleTs = Double.NaN;
+
+    /** Status bitfield; see the {@code RAW_STATUS_*} constants. Bits 21-63 must stay zero. */
+    public long status;
+
+    /** Per module: cumulative wheel angle, rad; forward roll positive; no wheel radius applied. */
+    public final double[] drivePos;
+
+    /** Per module: wheel angular velocity, rad/s. */
+    public final double[] driveVel;
+
+    /** Per module: signed torque-producing drive current, A. */
+    public final double[] driveCurrent;
+
+    /** Per module: stamp of {@code drivePos} (shared by velocity and current), s. */
+    public final double[] driveTs;
+
+    /** Per module: steer angle, rad, (-pi, pi], CCW from above, 0 = rolling toward robot +x. */
+    public final double[] steer;
+
+    /** Per module: stamp of {@code steer}, s. */
+    public final double[] steerTs;
+
+    /** Pigeon angular velocity in the robot frame, rad/s. */
+    public double gyroX = Double.NaN;
+
+    /** Pigeon angular velocity in the robot frame, rad/s. */
+    public double gyroY = Double.NaN;
+
+    /** Pigeon angular velocity in the robot frame, rad/s; CCW positive. */
+    public double gyroZ = Double.NaN;
+
+    /** Stamp of {@code gyroZ}, s. */
+    public double gyroTs = Double.NaN;
+
+    /** Pigeon acceleration including gravity, m/s^2. */
+    public double accelX = Double.NaN;
+
+    /** Pigeon acceleration including gravity, m/s^2. */
+    public double accelY = Double.NaN;
+
+    /** Pigeon acceleration including gravity, m/s^2. */
+    public double accelZ = Double.NaN;
+
+    /** Stamp of the accelerometer axes, s. */
+    public double accelTs = Double.NaN;
+
+    /** Pigeon accumulated Z rotation, rad, unwrapped. */
+    public double accumZ = Double.NaN;
+
+    /** Pigeon fused yaw, rad, unwrapped. Fallback only. */
+    public double yaw = Double.NaN;
+
+    /** Stamp of {@code yaw} (shared by {@code accumZ}), s. */
+    public double yawTs = Double.NaN;
+
+    /** SystemCore IMU rate, rad/s; NaN if not implemented. */
+    public double scGx = Double.NaN;
+
+    /** SystemCore IMU rate, rad/s; NaN if not implemented. */
+    public double scGy = Double.NaN;
+
+    /** SystemCore IMU rate, rad/s; NaN if not implemented. */
+    public double scGz = Double.NaN;
+
+    /** SystemCore IMU acceleration including gravity, m/s^2; NaN if not implemented. */
+    public double scAx = Double.NaN;
+
+    /** SystemCore IMU acceleration including gravity, m/s^2; NaN if not implemented. */
+    public double scAy = Double.NaN;
+
+    /** SystemCore IMU acceleration including gravity, m/s^2; NaN if not implemented. */
+    public double scAz = Double.NaN;
+
+    /** SystemCore IMU sample stamp, s; NaN if not implemented. */
+    public double scTs = Double.NaN;
+
+    /**
+     * Creates a sample for {@code moduleCount} modules, every value NaN and status 0.
+     *
+     * @param moduleCount module count, 1 through {@link VisionLinkProtocol#RAW_MAX_MODULES}
+     */
+    public RawOdometrySample(int moduleCount) {
+      VisionLinkProtocol.rawSize(moduleCount); // validates the range
+      m_moduleCount = moduleCount;
+      drivePos = nanArray(moduleCount);
+      driveVel = nanArray(moduleCount);
+      driveCurrent = nanArray(moduleCount);
+      driveTs = nanArray(moduleCount);
+      steer = nanArray(moduleCount);
+      steerTs = nanArray(moduleCount);
+    }
+
+    /**
+     * Returns the module count this sample was sized for.
+     *
+     * @return the module count
+     */
+    public int moduleCount() {
+      return m_moduleCount;
+    }
+
+    private static double[] nanArray(int n) {
+      double[] a = new double[n];
+      java.util.Arrays.fill(a, Double.NaN);
+      return a;
+    }
+  }
+
+  // ===========================================================================================
+  // RawOdometrySource
+  // ===========================================================================================
+
+  /**
+   * Supplies raw sensor data to {@link OdometrySender} for Stream 4.
+   *
+   * <p>Same contract as {@link OdometrySource}: called on the odometry thread and only there, it
+   * fills the caller-owned sample rather than allocating, never blocks, and takes every timestamp
+   * from {@link SpineClock}. It is called before the Stream 1 source in the same tick, so one
+   * production sampler can read each sensor once and serve both streams.
+   *
+   * <p>Raw values only: no latency compensation, averaging or filtering, and no coupling or wheel
+   * radius compensation on drive positions. Keep {@code status} bits 21-63 zero. The consumer
+   * breaks its odometry chains if a {@code _ts} goes backwards, exceeds {@code sampleTs}, or if
+   * {@code sampleTs} goes backwards; reading {@link SpineClock} once per tick avoids all three.
+   */
+  public interface RawOdometrySource {
+    /**
+     * Fills {@code dest} with the current raw sensor state.
+     *
+     * @param dest sample to overwrite; reused across calls, so write every field you own
+     * @return true if {@code dest} holds a sample to send; false to skip this tick and send nothing
+     */
+    boolean fill(RawOdometrySample dest);
+
+    /**
+     * Returns how many ticks saw no sensor input change. Published alongside the Stream 4
+     * counters.
+     *
+     * @return the stale-tick count, or 0 if the source doesn't track it
+     */
+    default long getStaleTickCount() {
+      return 0;
+    }
+  }
+
+  // ===========================================================================================
   // TriggerRing
   // ===========================================================================================
 
@@ -915,7 +1353,13 @@ public final class SpineUDP {
    * never crosses a thread boundary and there is no handoff to get wrong. One off-heap buffer and one
    * {@link OdometrySample} are allocated at construction and reused forever.
    *
-   * <p>Nothing starts until {@link #start} is called; constructing the sender only opens the socket.
+   * <p><b>Stream 4</b> rides on the same thread and tick. If a {@link RawOdometrySource} is passed
+   * to {@link #start(OdometrySource, RawOdometrySource)}, each tick fills and sends the raw packet
+   * first, then Stream 1, so a production sampler can read every sensor once for both streams. Each
+   * stream has its own socket, buffer and sequence number, and a skipped tick never uses up a
+   * sequence number. Either source may be null.
+   *
+   * <p>Nothing starts until {@link #start} is called; constructing the sender only opens the sockets.
    */
   public static final class OdometrySender implements AutoCloseable {
     private final InetSocketAddress m_target;
@@ -928,15 +1372,27 @@ public final class SpineUDP {
     private final Counter m_sentCount = new Counter();
     private final Counter m_sendErrorCount = new Counter();
     private final Counter m_skippedCount = new Counter();
+
+    // Stream 4; null target and channel when constructed without a raw port.
+    private final InetSocketAddress m_rawTarget;
+    private final DatagramChannel m_rawChannel;
+    private final ByteBuffer m_rawBuf;
+    private final RawOdometrySample m_rawSample;
+    private final Counter m_rawSentCount = new Counter();
+    private final Counter m_rawSendErrorCount = new Counter();
+    private final Counter m_rawSkippedCount = new Counter();
+
     private final StatsPublisher m_stats;
 
     private long m_seq; // odometry thread only
+    private long m_rawSeq; // odometry thread only
     private volatile boolean m_closed;
     private OdometrySource m_source;
+    private RawOdometrySource m_rawSource;
     private HalPeriodicThread m_periodic;
 
     /**
-     * Creates a sender from the link configuration.
+     * Creates a sender from the link configuration, able to send both Stream 1 and Stream 4.
      *
      * @param config link configuration
      */
@@ -944,13 +1400,15 @@ public final class SpineUDP {
       this(
           config.orinHost(),
           config.odometryPort(),
+          config.rawOdometryPort(),
+          config.rawModuleCount(),
           config.odometryRateHz(),
           config.statsTable(),
           config.statsPublishPeriodSeconds());
     }
 
     /**
-     * Creates a sender against an explicit destination, e.g. for loopback tests.
+     * Creates a Stream 1 only sender against an explicit destination, e.g. for loopback tests.
      *
      * @param host destination host
      * @param port destination UDP port
@@ -960,8 +1418,33 @@ public final class SpineUDP {
      */
     public OdometrySender(
         String host, int port, int rateHz, String statsTable, double statsPeriodSeconds) {
+      this(host, port, -1, VisionLinkProtocol.RAW_ROBOT_MODULE_COUNT, rateHz, statsTable, statsPeriodSeconds);
+    }
+
+    /**
+     * Creates a sender for Stream 1 and Stream 4 against an explicit destination.
+     *
+     * @param host destination host
+     * @param port Stream 1 destination UDP port
+     * @param rawPort Stream 4 destination UDP port, or -1 for none
+     * @param rawModuleCount modules in each Stream 4 packet, 1 through {@link
+     *     VisionLinkProtocol#RAW_MAX_MODULES}
+     * @param rateHz send rate, in hertz
+     * @param statsTable NetworkTables table for the counters
+     * @param statsPeriodSeconds counter publish period
+     */
+    public OdometrySender(
+        String host,
+        int port,
+        int rawPort,
+        int rawModuleCount,
+        int rateHz,
+        String statsTable,
+        double statsPeriodSeconds) {
       m_target = new InetSocketAddress(host, port);
       m_periodSeconds = 1.0 / rateHz;
+      m_rawBuf = VisionLinkProtocol.allocate(VisionLinkProtocol.rawSize(rawModuleCount));
+      m_rawSample = new RawOdometrySample(rawModuleCount);
       m_stats =
           new StatsPublisher(
               statsTable,
@@ -972,34 +1455,106 @@ public final class SpineUDP {
               "odomSkipped",
               "odomLateTicks",
               "odomTickErrors",
-              "odomStaleTicks");
+              "odomStaleTicks",
+              "rawSent",
+              "rawSendErrors",
+              "rawSkipped",
+              "rawStaleTicks");
       try {
         m_channel = DatagramChannel.open();
         m_channel.configureBlocking(true);
+        if (rawPort > 0) {
+          m_rawTarget = new InetSocketAddress(host, rawPort);
+          m_rawChannel = DatagramChannel.open();
+          m_rawChannel.configureBlocking(true);
+        } else {
+          m_rawTarget = null;
+          m_rawChannel = null;
+        }
       } catch (IOException e) {
         throw new RuntimeException("[VisionLink] Failed to open odometry sender socket", e);
       }
     }
 
     /**
-     * Starts the send loop. Idempotent; a second call is ignored.
+     * Starts the Stream 1 send loop. Idempotent; a second call is ignored.
      *
      * @param source supplies odometry each tick, on the odometry thread
      */
-    public synchronized void start(OdometrySource source) {
+    public void start(OdometrySource source) {
+      start(source, null);
+    }
+
+    /**
+     * Starts the send loop for Stream 1, Stream 4 or both. Idempotent; a second call is ignored.
+     *
+     * @param source supplies Stream 1 odometry each tick, or null to send no Stream 1
+     * @param rawSource supplies Stream 4 raw data each tick, or null to send no Stream 4
+     * @throws IllegalStateException if {@code rawSource} is given but this sender has no raw port
+     */
+    public synchronized void start(OdometrySource source, RawOdometrySource rawSource) {
       if (m_periodic != null) {
         return;
       }
+      if (rawSource != null && m_rawChannel == null) {
+        throw new IllegalStateException("this OdometrySender was built without a Stream 4 port");
+      }
       m_source = source;
+      m_rawSource = rawSource;
       m_periodic = new HalPeriodicThread("VisionLink-Odometry", m_periodSeconds, this::tick, 0);
       m_periodic.start();
-      System.out.println("[VisionLink] Odometry sender started -> " + m_target);
+      System.out.println(
+          "[VisionLink] Odometry sender started -> "
+              + (source != null ? "Stream 1 " + m_target : "no Stream 1")
+              + ", "
+              + (rawSource != null ? "Stream 4 " + m_rawTarget : "no Stream 4"));
     }
 
     private void tick() {
       if (m_closed) {
         return;
       }
+      if (m_rawSource != null) {
+        sendRaw();
+      }
+      if (m_source != null) {
+        sendOdometry();
+      }
+
+      if (m_stats.due()) {
+        long[] v = m_stats.values();
+        v[0] = m_sentCount.get();
+        v[1] = m_sendErrorCount.get();
+        v[2] = m_skippedCount.get();
+        v[3] = m_periodic.getLateTickCount();
+        v[4] = m_periodic.getTickErrorCount();
+        v[5] = m_source != null ? m_source.getStaleTickCount() : 0;
+        v[6] = m_rawSentCount.get();
+        v[7] = m_rawSendErrorCount.get();
+        v[8] = m_rawSkippedCount.get();
+        v[9] = m_rawSource != null ? m_rawSource.getStaleTickCount() : 0;
+        m_stats.publish();
+      }
+    }
+
+    private void sendRaw() {
+      if (!m_rawSource.fill(m_rawSample)) {
+        m_rawSkippedCount.increment();
+        return;
+      }
+      VisionLinkProtocol.encodeRawOdometry(m_rawBuf, 0, m_rawSeq++, m_rawSample);
+      try {
+        m_rawBuf.clear(); // absolute puts left position alone; rewind for the relative send
+        m_rawChannel.send(m_rawBuf, m_rawTarget);
+        m_rawSentCount.increment();
+      } catch (ClosedChannelException e) {
+        m_closed = true; // shutting down
+      } catch (IOException e) {
+        m_rawSendErrorCount.increment();
+      }
+    }
+
+    private void sendOdometry() {
       if (m_source.fill(m_sample)) {
         VisionLinkProtocol.encodeOdometry(
             m_buf,
@@ -1024,17 +1579,33 @@ public final class SpineUDP {
       } else {
         m_skippedCount.increment();
       }
+    }
 
-      if (m_stats.due()) {
-        long[] v = m_stats.values();
-        v[0] = m_sentCount.get();
-        v[1] = m_sendErrorCount.get();
-        v[2] = m_skippedCount.get();
-        v[3] = m_periodic.getLateTickCount();
-        v[4] = m_periodic.getTickErrorCount();
-        v[5] = m_source.getStaleTickCount();
-        m_stats.publish();
-      }
+    /**
+     * Returns the number of Stream 4 packets successfully handed to the socket.
+     *
+     * @return the sent-packet count
+     */
+    public long getRawSentCount() {
+      return m_rawSentCount.get();
+    }
+
+    /**
+     * Returns the number of Stream 4 sends that threw an {@link IOException}.
+     *
+     * @return the send-error count
+     */
+    public long getRawSendErrorCount() {
+      return m_rawSendErrorCount.get();
+    }
+
+    /**
+     * Returns the number of ticks the raw source declined to supply a sample for.
+     *
+     * @return the skipped-tick count
+     */
+    public long getRawSkippedCount() {
+      return m_rawSkippedCount.get();
     }
 
     /**
@@ -1082,6 +1653,9 @@ public final class SpineUDP {
       }
       try {
         m_channel.close();
+        if (m_rawChannel != null) {
+          m_rawChannel.close();
+        }
       } catch (IOException e) {
         System.err.println("[VisionLink] Error closing odometry sender: " + e.getMessage());
       }

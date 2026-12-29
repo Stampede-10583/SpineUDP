@@ -3,10 +3,13 @@
 
 spine_companion:
   ros__parameters:
-    # Where Streams 1 and 3 are received. 0.0.0.0 = every interface.
+    # Where Streams 1, 3 and 4 are received. 0.0.0.0 = every interface.
     bind_address: "0.0.0.0"
     odometry_port: 5801          # Stream 1
     trigger_port: 5803           # Stream 3
+    raw_odometry_port: 5804      # Stream 4
+    # Swerve modules in Stream 4. Fixed at 4 for this robot; any other value is rejected.
+    raw_module_count: 4
     # Where Stream 2 goes: the roboRIO (10.105.83.2), or 127.0.0.1 for simulation.
     rio_address: "10.105.83.2"
     rio_pose_port: 5802

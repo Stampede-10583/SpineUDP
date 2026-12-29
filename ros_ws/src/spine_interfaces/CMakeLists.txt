@@ -8,6 +8,7 @@ find_package(rosidl_default_generators REQUIRED)
 rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/SpineOdometry.msg"
   "msg/SpineTrigger.msg"
+  "msg/SpineRawOdometry.msg"
   "msg/FusedPose.msg"
   "msg/LinkStats.msg"
   "msg/LinkEvent.msg"
