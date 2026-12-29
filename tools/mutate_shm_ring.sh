@@ -248,9 +248,21 @@ m R30 ring 'ShmRing.TooLongIsRefusedAndNoRoomConsumesNothing' none 'too-long che
     if (len > v_.max_payload() + 1) {
 EOF
 m R31 ring 'ShmRing.TooLongIsRefusedAndNoRoomConsumesNothing' none 'no room check removed' <<'EOF'
-    if (s_len > cap) {
+    if (!discard && s_len > cap) {
 ====
     if (false) {
+EOF
+m R48 ring 'ShmRing.SkipDropsARecordTooLongForTheBufferAndTheNextIsDelivered' none 'skip stops on a long record too' <<'EOF'
+    if (!discard && s_len > cap) {
+====
+    if (s_len > cap) {
+EOF
+m R49 ring 'ShmRing.SkipDropsARecordTooLongForTheBufferAndTheNextIsDelivered' none 'a skipped record counts as read' <<'EOF'
+    if (discard) {
+      ++skipped_;
+====
+    if (false) {
+      ++skipped_;
 EOF
 m R32 ring 'ShmRing.ReadNewestLeavesTheLastRecord' none 'read_newest drops its record' <<'EOF'
       if (r.status == ReadStatus::kEmpty && got) {

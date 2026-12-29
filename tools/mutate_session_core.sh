@@ -211,10 +211,12 @@ perl -e '
       ++counters_.tavslam_restarts;
 ==>
       (void)0;
-@@ M12 src/session_core.cpp SessionCoreTavRestart.InWaitRio
-  } else if (!tav_known_ || row.tavslam_instance != tav_instance_) {
+@@ M12 src/session_core.cpp SessionCore.NewTavslamInstanceIsARestartEvenWhenItsCounterIsHigher
+  } else if (!tav_known_ || row.tavslam_instance != tav_instance_ ||
+    row.counter < tav_counter_)
 ==>
-  } else if (!tav_known_) {
+  } else if (!tav_known_ ||
+    row.counter < tav_counter_)
 @@ M13 src/session_core.cpp SessionCoreTavRestart.InRequesting
     tav_ = row;
     if (restart) {

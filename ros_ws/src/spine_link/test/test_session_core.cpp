@@ -1820,3 +1820,17 @@ TEST(SessionCore, TavslamRestartWithTheSameInstanceIdIsARestart)
     << "never LIVE again after a restart with the same instance id";
   EXPECT_EQ(h.core.failures(), 0);
 }
+
+TEST(SessionCore, NewTavslamInstanceIsARestartEvenWhenItsCounterIsHigher)
+{
+  // The instance-id check on its own: the new instance's counter does not go backwards, so only
+  // the changed tavslam_instance can show the restart (mutation M12).
+  Harness h;
+  ASSERT_TRUE(h.reach(State::kWaitRio));
+  const auto restarts = h.core.counters().tavslam_restarts;
+  h.tav_instance = 0x8888;
+  h.tav_counter += 100;
+  h.send_tav(false);
+  EXPECT_EQ(h.core.counters().tavslam_restarts, restarts + 1);
+  EXPECT_EQ(h.st(), State::kNotReady);  // the new instance only seeds
+}
