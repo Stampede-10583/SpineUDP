@@ -729,6 +729,21 @@ public:
 
   ReadResult read(std::uint8_t * out, std::size_t cap, std::uint16_t & type, std::uint16_t & len)
   {
+    return read_impl(out, cap, type, len, false);
+  }
+
+  // Drops the next record without copying it: after kNoRoom, or for a record the caller cannot
+  // use. Same checks as read(): a gap returns kResync and drops nothing. On kRecord, `type` and
+  // `len` describe the dropped record; it counts in skipped(), not records().
+  ReadResult skip(std::uint16_t & type, std::uint16_t & len)
+  {
+    return read_impl(nullptr, 0, type, len, true);
+  }
+
+private:
+  ReadResult read_impl(std::uint8_t * out, std::size_t cap, std::uint16_t & type,
+    std::uint16_t & len, bool discard)
+  {
     ReadResult r;
     if (!attached_) {
       r.status = ReadStatus::kNotAttached;
@@ -769,23 +784,28 @@ public:
       }
       return resync_mismatch();
     }
-    if (s_len > cap) {
+    if (!discard && s_len > cap) {
       r.status = ReadStatus::kNoRoom;
       len = s_len;
       return r;
     }
-    if (s_len > 0) {
+    if (!discard && s_len > 0) {
       std::memcpy(out, s + kSlotHeaderBytes, s_len);
     }
     type = s_type;
     len = s_len;
     ++tail_;
     h_->tail.store(tail_, std::memory_order_release);
-    ++records_;
+    if (discard) {
+      ++skipped_;
+    } else {
+      ++records_;
+    }
     r.status = ReadStatus::kRecord;
     return r;
   }
 
+public:
   // For state rows: reads everything available and leaves the newest record in `out`. Returns
   // kRecord if at least one record was read; a kResync (or kNoRoom) is returned at once, and the
   // caller calls again.
@@ -811,7 +831,10 @@ public:
     }
   }
 
-  // Raise consumer_hb (call every 0.1 s, and keep calling it even when the estimator stalls).
+  // Raise consumer_hb (call every 0.1 s). Same thread as every other Consumer call: it touches the
+  // clock guard and the attach state, and a reopen rebinds the header, so calling it from another
+  // thread is a data race. If the reading thread stalls for t_to, the producer reports
+  // RING_STALE_CONSUMER; that is the v1 contract.
   void heartbeat(std::int64_t now_ns)
   {
     clock_.apply(now_ns);
@@ -847,6 +870,7 @@ public:
   std::uint64_t session() const {return my_cs_;}
   std::uint64_t tail() const {return tail_;}
   std::uint64_t records() const {return records_;}
+  std::uint64_t skipped() const {return skipped_;}
   std::uint64_t resyncs() const {return resyncs_;}
   std::uint64_t lost_total() const {return lost_total_;}
   std::uint64_t clock_backwards() const {return clock_.backwards;}
@@ -979,6 +1003,7 @@ private:
   std::uint64_t last_phb_ = 0;
   std::int64_t phb_change_ns_ = 0;
   std::uint64_t records_ = 0;
+  std::uint64_t skipped_ = 0;
   std::uint64_t resyncs_ = 0;
   std::uint64_t lost_total_ = 0;
   std::uint64_t mismatches_ = 0;

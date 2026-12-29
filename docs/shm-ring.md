@@ -101,7 +101,8 @@ consumer that stops reading, **some records cannot be delivered**. What the desi
   says.
 - The session rings carry a fresh row every 0.1 s. The consumer acts on the newest row it has read,
   as TavSLAM's keep-last-1 topics did (TavSLAM to confirm). A full session ring follows the same
-  option and raises the same fault (64 slots, about 6 s of rows; ROUGH). Its rows are state, not
+  option and raises the same fault (256 slots: about 5-8 s of the companion's 30-50 rows/s on
+  `/spine.session`; ROUGH). Its rows are state, not
   events, so the next row after recovery replaces what was missed.
 
 ## 6. Faults and the ROS side
@@ -176,6 +177,11 @@ covers `shm`.
   `seed` defaults to 0 = random. As a second defence the ring never republishes the id already in
   the header (`detail::distinct_session`, both sides), so a restart stays visible even on a
   collision.
-- **A dead producer** whose name is still in `/dev/shm`: the consumer reports one gap, then keeps
-  `RING_STALE_PRODUCER` latched while it is still the same dead producer (no new session, heartbeat
-  or record), and counts no further gap (fixed after review, 2026-12-13).
+- **A dead producer** whose name is still in `/dev/shm`: both consumers keep `RING_STALE_PRODUCER`
+  latched while it is still the same dead producer (no new session, heartbeat or record), and count
+  no further gap (fixed after review, 2026-12-13). They differ in when they report the loss:
+  - the companion's `ConsumerPort` (`ring_ports.hpp`) reports **one gap at once**, when it first
+    sees the producer stale;
+  - the `ReferenceConsumer` that TavSLAM links (`shm_reference_consumer.hpp`) reports **no gap at
+    death**, and one `kResync` (`kProducerRestart`) when a new producer begins. Raising `request_n`
+    while the companion is dead would help nobody, so this is intended.

@@ -80,6 +80,9 @@ public:
 
   RingFault fault() const {return open_ ? producer_.fault() : RingFault::kNone;}
   RingCounters counters() const {return open_ ? view_.peek_counters() : RingCounters{};}
+  // The producer session id actually published. open() may publish a different id than the one
+  // passed (detail::distinct_session never republishes the id already in the header). 0 if not open.
+  std::uint64_t session() const {return open_ ? producer_.session() : 0;}
 
 private:
   const char * name_;

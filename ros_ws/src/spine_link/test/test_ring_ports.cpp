@@ -141,6 +141,21 @@ TEST(RingPorts, SlotSizeRoundsToEight)
   EXPECT_EQ(ProducerPort::slot_size_for(48), 72u);
 }
 
+TEST(RingPorts, ProducerSessionIsTheIdActuallyPublished)
+{
+  const Unlink u{unique_name("sid")};
+  ProducerPort p(u.name.c_str(), 48, 8, 500 * kMs, 100 * kMs);
+  EXPECT_EQ(p.session(), 0u);                 // not open
+  ASSERT_TRUE(p.open(11, 0));
+  EXPECT_EQ(p.session(), 11u);
+  EXPECT_EQ(p.session(), p.counters().producer_session);
+  ProducerPort p2(u.name.c_str(), 48, 8, 500 * kMs, 100 * kMs);
+  ASSERT_TRUE(p2.open(11, 10 * kMs));         // same id asked for: never republished
+  EXPECT_NE(p2.session(), 11u);
+  EXPECT_NE(p2.session(), 0u);
+  EXPECT_EQ(p2.session(), p2.counters().producer_session);
+}
+
 // Hardware check 2026-12-14, step 8: TavSLAM (producer here) died, the companion's consumer saw it
 // stale, and the restarted TavSLAM came back with the SAME producer session id (a fixed seed).
 // The consumer must re-sync and deliver again.

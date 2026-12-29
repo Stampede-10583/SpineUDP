@@ -96,7 +96,8 @@ enum class MatchOutcome : std::uint8_t
   kNoLock = 3,
 };
 
-// TavslamStatusRow.request_reason: codes 0-4 are TavSLAM's own (the node only logs them). 5 is
+// TavslamStatusRow.request_reason: codes 0-4 are TavSLAM's own (the companion logs each rise of
+// request_n with its reason). 5 is
 // the one the reference consumer raises itself: a ring resync or reopen lost data between the node
 // and TavSLAM.
 inline constexpr std::uint32_t kRequestReasonRingResync = 5;

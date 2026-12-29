@@ -72,6 +72,7 @@ ORIN_COUNTERS = {
     'ring_full_events': 'ringFullEvents',
     'ring_not_attached': 'ringNotAttached',
     'ring_resyncs': 'ringResyncs',
+    'ring_records_skipped': 'ringRecordsSkipped',
 }
 
 # Non-counter LinkStats fields also published (uint32 codes).

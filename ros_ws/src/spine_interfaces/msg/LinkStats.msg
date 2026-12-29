@@ -47,5 +47,6 @@ uint64 ring_unwritten    # records NOT written (full ring or stalled consumer); 
 uint64 ring_full_events  # transitions into RING_FULL
 uint64 ring_not_attached # records skipped because no consumer had attached yet (not a fault)
 uint64 ring_resyncs      # times the companion's consumer of /tavslam.* saw a producer restart or epoch
+uint64 ring_records_skipped  # /tavslam.* records dropped unread: too long, unknown type or undecodable
 uint32 session_state     # SessionCore state (0 NOT_READY .. 6 BACKOFF)
 uint32 session_fault     # fault code shown to the operator (0 = none); ring faults included

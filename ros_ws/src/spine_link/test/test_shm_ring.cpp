@@ -736,6 +736,50 @@ TEST(ShmRing, TooLongIsRefusedAndNoRoomConsumesNothing)
   EXPECT_EQ(r.cons->read(big, sizeof(big), t, len).status, ReadStatus::kRecord);
 }
 
+TEST(ShmRing, SkipDropsARecordTooLongForTheBufferAndTheNextIsDelivered)
+{
+  Rig r(8, 96);  // max payload 72
+  std::uint8_t big[72] = {};
+  ASSERT_EQ(r.prod->write(9, big, 72, 0), WriteResult::kWritten);
+  ASSERT_EQ(r.put(7), WriteResult::kWritten);
+  std::uint8_t out[16];
+  std::uint16_t t = 0;
+  std::uint16_t len = 0;
+  ASSERT_EQ(r.cons->read(out, sizeof(out), t, len).status, ReadStatus::kNoRoom);
+  ASSERT_EQ(r.cons->skip(t, len).status, ReadStatus::kRecord);
+  EXPECT_EQ(t, 9u);
+  EXPECT_EQ(len, 72u);
+  EXPECT_EQ(r.cons->skipped(), 1u);
+  EXPECT_EQ(r.cons->records(), 0u);
+  EXPECT_EQ(r.h().tail.load(), 1u);  // published: the producer sees the slot freed
+  std::uint64_t seq = 0;
+  ASSERT_EQ(r.get(seq).status, ReadStatus::kRecord);
+  EXPECT_EQ(seq, 7u);
+  EXPECT_EQ(r.cons->records(), 1u);
+  EXPECT_EQ(r.cons->skip(t, len).status, ReadStatus::kEmpty);
+  EXPECT_EQ(r.cons->skipped(), 1u);
+}
+
+TEST(ShmRing, SkipAcrossAProducerRestartIsAResyncAndDropsNothingNew)
+{
+  Rig r(8);
+  ASSERT_EQ(r.put(1), WriteResult::kWritten);
+  Producer p2(r.view, ProducerConfig{kTo});
+  ASSERT_TRUE(p2.begin(0x9999, 0));
+  std::uint16_t t = 0;
+  std::uint16_t len = 0;
+  const ReadResult g = r.cons->skip(t, len);
+  ASSERT_EQ(g.status, ReadStatus::kResync);
+  EXPECT_EQ(g.cause, ResyncCause::kProducerRestart);
+  EXPECT_EQ(r.cons->skipped(), 0u);
+  std::uint8_t b[kPayLen];
+  make_payload(101, b);
+  ASSERT_EQ(p2.write(0, b, kPayLen, 0), WriteResult::kWritten);
+  std::uint64_t seq = 0;
+  ASSERT_EQ(r.get(seq).status, ReadStatus::kRecord);
+  EXPECT_EQ(seq, 101u);
+}
+
 TEST(ShmRing, ReadNewestLeavesTheLastRecord)
 {
   Rig r(16);

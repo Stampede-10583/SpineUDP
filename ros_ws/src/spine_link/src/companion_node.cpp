@@ -628,17 +628,25 @@ private:
         std::array<std::uint8_t, ring::kSessionSlotPayload> buf{};
         std::uint16_t type = 0;
         std::uint16_t len = 0;
-        for (int i = 0; i < 4; ++i) {  // a resync returns at once; read again after it
+        for (int i = 0; i < 8; ++i) {  // a resync or a skip returns at once; read again after it
           const auto r = status_ring_->consumer().read_newest(buf.data(), buf.size(), type, len);
           if (r.status == shm::ReadStatus::kResync) {
             ++ring_resyncs_;
             continue;
           }
-          if (r.status == shm::ReadStatus::kRecord && type == ring::kTavslamStatusRow) {
-            const auto row = session::decode_tavslam_status_row(buf.data(), len);
+          if (r.status == shm::ReadStatus::kNoRoom) {
+            skip_record(*status_ring_);  // too long for any row: drop it, never stop on it
+            continue;
+          }
+          if (r.status == shm::ReadStatus::kRecord) {
+            const auto row = type == ring::kTavslamStatusRow ?
+              session::decode_tavslam_status_row(buf.data(), len) : std::nullopt;
             if (row) {
+              log_request(*row);
               std::lock_guard<std::mutex> lock(mutex_);
               core_->on_tavslam_status(*row, mono_ns());
+            } else {
+              ++ring_records_skipped_;  // unknown type or undecodable newest row
             }
           }
           break;
@@ -648,6 +656,37 @@ private:
         ++ring_resyncs_;
       }
     }
+  }
+
+  // Ring thread: drops the record the consumer could not read into its buffer (kNoRoom), so the
+  // loop moves past it instead of stopping on it at every poll.
+  void skip_record(shm::ConsumerPort & port)
+  {
+    std::uint16_t type = 0;
+    std::uint16_t len = 0;
+    const auto r = port.consumer().skip(type, len);
+    if (r.status == shm::ReadStatus::kRecord) {
+      ++ring_records_skipped_;
+    } else if (r.status == shm::ReadStatus::kResync) {
+      ++ring_resyncs_;
+    }
+  }
+
+  // Ring thread: logs each rise of TavSLAM's request_n with its request_reason. The first row of
+  // a TavSLAM instance only seeds the count. Rows read_newest() skipped are not seen, so a jump
+  // of more than one is logged once with the newest reason.
+  void log_request(const session::TavslamStatusRow & row)
+  {
+    if (req_seen_ && row.tavslam_instance == req_instance_ && row.request_n > req_n_) {
+      RCLCPP_INFO(get_logger(), "TavSLAM requested a new start: request_n %lld (+%lld), reason %u%s",
+        static_cast<long long>(row.request_n), static_cast<long long>(row.request_n - req_n_),
+        static_cast<unsigned>(row.request_reason),
+        row.request_reason == session::kRequestReasonRingResync ? " (RING_RESYNC: ring data lost)" :
+        "");
+    }
+    req_seen_ = true;
+    req_instance_ = row.tavslam_instance;
+    req_n_ = row.request_n;
   }
 
   // Ring thread only.
@@ -744,12 +783,18 @@ private:
             ++ring_resyncs_;
             continue;
           }
+          if (r.status == shm::ReadStatus::kNoRoom) {
+            skip_record(*pose_ring_);  // longer than a pose record: drop it, never stop on it
+            continue;
+          }
           if (r.status != shm::ReadStatus::kRecord) {
             break;
           }
           ring::FusedPoseRecord rec;
           if (type == ring::kFusedPose && ring::decode_fused_pose(buf.data(), len, rec)) {
             on_fused_pose({rec.controller_timestamp, rec.x, rec.y, rec.theta, rec.valid});
+          } else {
+            ++ring_records_skipped_;  // unknown type or undecodable pose record
           }
         }
       }
@@ -816,6 +861,7 @@ private:
       s->ring_not_attached = d.not_attached + ss.not_attached;
     }
     s->ring_resyncs = ring_resyncs_;
+    s->ring_records_skipped = ring_records_skipped_;
     s->session_state = session_state_.load(std::memory_order_relaxed);
     s->session_fault = session_fault_.load(std::memory_order_relaxed);
 
@@ -884,6 +930,7 @@ private:
       kv("ringUnwritten", s->ring_unwritten);
       kv("ringFullEvents", s->ring_full_events);
       kv("ringResyncs", s->ring_resyncs);
+      kv("ringRecordsSkipped", s->ring_records_skipped);
     }
     diag.status.push_back(std::move(st));
 
@@ -914,6 +961,10 @@ private:
   std::atomic<std::uint32_t> data_fault_{0};
   std::int64_t t_hb_ns_ = 100'000'000;
   std::atomic<std::uint64_t> ring_resyncs_{0};
+  std::atomic<std::uint64_t> ring_records_skipped_{0};  // /tavslam.* records dropped unread
+  bool req_seen_ = false;               // ring thread: request_n logging
+  std::uint64_t req_instance_ = 0;
+  std::int64_t req_n_ = 0;
   std::atomic<std::uint32_t> session_state_{0};
   std::atomic<std::uint32_t> session_fault_{0};
   std::thread ring_thread_;
