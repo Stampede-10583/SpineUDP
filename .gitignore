@@ -203,3 +203,12 @@ __pycache__/
 docs/handover/
 # Windows download sidecars
 *:Zone.Identifier
+
+# Agent context and handoff files: kept locally, never published
+CLAUDE.md
+HANDOFF_REFERENCE.md
+SPINE_HANDOFF.md
+HEARTBEAT.md
+WORK_ORDER*.md
+work-orders/
+hwcheck-*/
