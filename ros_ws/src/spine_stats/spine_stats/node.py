@@ -6,9 +6,13 @@
 - Subscribes read-only to the RIO's VisionLink/* (and the bench's SpineBench/*), so every log
   snapshot records both ends side by side.
 - Writes rotating JSON Lines logs: 1 Hz snapshots, every LinkEvent, and NT connects/disconnects.
+- Relays the session handshake rows between NT and the companion (session_relay.py): NT
+  /Spine/Session/rio -> spine/session/rio_rx, spine/session/orin_tx -> NT /Spine/Session/orin, and
+  mirrors the Orin row under Spine/Orin/session/*. Inert until the companion publishes a row.
 
 Parameters:
   nt_server       RIO address for NT4. Empty: find the RIO by team number.
+  nt_port         NT4 server port (0 = the default, 5810); tests and the hop measurement only
   team            team number used when nt_server is empty (10583)
   nt_identity     NT4 client identity ("spine-orin")
   log_dir         where spine-orin.jsonl is written. Empty: $SPINE_LOG_DIR, else
@@ -26,9 +30,10 @@ import rclpy
 import rclpy.executors
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
-from spine_interfaces.msg import AdapterStats, LinkEvent, LinkStats
+from spine_interfaces.msg import AdapterStats, LinkEvent, LinkStats, SessionRow
 
 from spine_stats.jsonl import JsonlLog
+from spine_stats.session_relay import SessionRelay
 
 try:
     import ntcore
@@ -53,7 +58,25 @@ ORIN_COUNTERS = {
     'raw_seq_gaps': 'rawSeqGaps',
     'raw_decode_errors': 'rawDecodeErrors',
     'trig_stalls': 'trigStalls',
+    'session_starts': 'sessionStarts',
+    'session_lives': 'sessionLives',
+    'session_failures_total': 'sessionFailuresTotal',
+    'session_restarts_rio': 'sessionRestartsRio',
+    'session_restarts_tavslam': 'sessionRestartsTavslam',
+    'withheld_session_not_live': 'withheldSessionNotLive',
+    'withheld_session_not_in_table': 'withheldSessionNotInTable',
+    'withheld_session_before_start': 'withheldSessionBeforeStart',
+    'session_clock_backwards': 'sessionClockBackwards',
+    'ring_written': 'ringWritten',
+    'ring_unwritten': 'ringUnwritten',
+    'ring_full_events': 'ringFullEvents',
+    'ring_not_attached': 'ringNotAttached',
+    'ring_resyncs': 'ringResyncs',
+    'ring_records_skipped': 'ringRecordsSkipped',
 }
+
+# Non-counter LinkStats fields also published (uint32 codes).
+ORIN_CODES = {'session_state': 'sessionState', 'session_fault': 'sessionFault'}
 
 EVENT_KINDS = {
     LinkEvent.RIO_RESTART: 'RIO_RESTART',
@@ -70,6 +93,7 @@ RIO_TABLES = ('VisionLink', 'SpineBench')
 def stats_to_dict(msg):
     """LinkStats -> {NT topic name: value}, plus the restart timestamp."""
     out = {nt: int(getattr(msg, field)) for field, nt in ORIN_COUNTERS.items()}
+    out.update({nt: int(getattr(msg, field)) for field, nt in ORIN_CODES.items()})
     out['lastRestartControllerTimestamp'] = msg.last_restart_controller_timestamp
     return out
 
@@ -79,6 +103,7 @@ class SpineStats(Node):
     def __init__(self):
         super().__init__('spine_stats')
         self.declare_parameter('nt_server', '10.105.83.2')
+        self.declare_parameter('nt_port', 0)
         self.declare_parameter('team', 10583)
         self.declare_parameter('nt_identity', 'spine-orin')
         self.declare_parameter('log_dir', '')
@@ -108,7 +133,10 @@ class SpineStats(Node):
 
         self._nt = None
         self._nt_pubs = {}
+        self._relay = None
+        self._rio_rx_pub = self.create_publisher(SessionRow, 'spine/session/rio_rx', 10)
         self._start_nt()
+        self.create_subscription(SessionRow, 'spine/session/orin_tx', self._on_orin_row, 10)
 
         self._log.write('start', log_path=self._log.path, nt=self._nt is not None,
                         nt_server=self.get_parameter('nt_server').value)
@@ -127,17 +155,38 @@ class SpineStats(Node):
         inst = ntcore.NetworkTableInstance.create()
         inst.startClient4(self.get_parameter('nt_identity').value)
         server = self.get_parameter('nt_server').value
-        if server:
+        port = int(self.get_parameter('nt_port').value)
+        if server and port:
+            inst.setServer(server, port)
+        elif server:
             inst.setServer(server)
         else:
             inst.setServerTeam(int(self.get_parameter('team').value))
         inst.addConnectionListener(True, self._on_nt_connection)
         orin = inst.getTable('Spine/Orin')
-        names = list(ORIN_COUNTERS.values()) + ['framesUnpaired', 'statsAgeMs', 'heartbeat']
+        names = (list(ORIN_COUNTERS.values()) + list(ORIN_CODES.values()) +
+                 ['framesUnpaired', 'statsAgeMs', 'heartbeat'])
         self._nt_pubs = {n: orin.getIntegerTopic(n).publish() for n in names}
         # Keep the RIO's tables flowing to this client, read-only.
         self._rio_sub = ntcore.MultiSubscriber(inst, [f'/{t}/' for t in RIO_TABLES])
         self._nt = inst
+        self._relay = SessionRelay(inst, self._publish_rio_row, ntcore, self._log)
+
+    def _publish_rio_row(self, values, present):
+        # NT listener thread -> ROS (rclpy publishers may be used from any thread). During
+        # shutdown the context may already be gone before the listener is removed: drop the row.
+        m = SessionRow()
+        m.values = values
+        m.present = present
+        try:
+            self._rio_rx_pub.publish(m)
+        except Exception:  # noqa: BLE001 - rclpy raises several types once shut down
+            if rclpy.ok():
+                raise
+
+    def _on_orin_row(self, msg):
+        if self._relay is not None:
+            self._relay.on_orin_row(msg.values)
 
     def _on_nt_connection(self, event):
         # Runs on an NT thread; JsonlLog is thread-safe.
@@ -200,6 +249,8 @@ class SpineStats(Node):
 
     def destroy_node(self):
         self._log.write('stop')
+        if self._relay is not None:
+            self._relay.close()
         self._log.close()
         if self._nt is not None:
             ntcore.NetworkTableInstance.destroy(self._nt)

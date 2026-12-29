@@ -4,7 +4,7 @@
   <name>spine_stats</name>
   <version>0.1.0</version>
   <description>Publishes the Orin-side Spine link counters to NetworkTables (Spine/Orin/*) as an NT4 client, and writes rotating JSON Lines logs of both ends of the link.</description>
-  <maintainer email="jameskorten4@gmail.com">FRC Team 10583</maintainer>
+  <maintainer email="146459441+Lup1n5@users.noreply.github.com">FRC Team 10583</maintainer>
   <license>BSD-3-Clause</license>
 
   <!-- pyntcore (RobotPy's NT4 client) has no rosdep key: it comes from pip, installed by

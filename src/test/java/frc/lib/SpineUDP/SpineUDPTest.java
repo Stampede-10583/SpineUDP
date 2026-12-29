@@ -352,7 +352,10 @@ class SpineUDPTest {
       writer.join();
     }
     System.out.println("[seqlock] " + snapshots + " snapshots, " + retries + " retries");
-    assertTrue(snapshots > 1000);
+    // Floor on accepted snapshots, only so that the consistency check above has run enough times.
+    // It is not a throughput requirement: a busy shared CI machine produced 785 in one second
+    // (2026-12-29) where a desktop produces over 10,000.
+    assertTrue(snapshots >= 100, "only " + snapshots + " snapshots checked");
   }
 
   @Test
@@ -501,6 +504,76 @@ class SpineUDPTest {
       assertTrue(receiver.getRecvCount() > 100, "receiver should have been running");
       assertTrue(trig.getSentCount() > 100, "trigger sender should have been running");
       assertTrue(clean, "a link thread allocated in every window (steady-state allocation): " + report);
+    }
+  }
+
+  /**
+   * T1 runs on the robot with nobody listening (no Orin, no PC). The senders aim at a loopback port
+   * with no socket bound, so every datagram draws an ICMP port-unreachable. The sends are
+   * unconnected, so the error must not come back as an exception: Streams 1, 3 and 4 keep sending,
+   * no send errors are counted, and the sender threads still have a clean allocation window.
+   */
+  @Test
+  void sendersStayCleanWithNoReceiverListening() throws Exception {
+    com.sun.management.ThreadMXBean mx =
+        (com.sun.management.ThreadMXBean) java.lang.management.ManagementFactory.getThreadMXBean();
+    mx.setThreadAllocatedMemoryEnabled(true);
+    int deadPort;
+    try (DatagramChannel probe = DatagramChannel.open().bind(new InetSocketAddress(kLoopback, 0))) {
+      deadPort = ((InetSocketAddress) probe.getLocalAddress()).getPort();
+    } // closed: nothing listens there now
+
+    try (OdometrySender odom =
+            new OdometrySender(
+                kLoopback, deadPort, deadPort, VisionLinkProtocol.RAW_ROBOT_MODULE_COUNT, 500, kStatsTable, 0.25);
+        TriggerTableSender trig = new TriggerTableSender(kLoopback, deadPort, kStatsTable, 0.25)) {
+      trig.start();
+      odom.start(
+          sample -> {
+            sample.set(SpineClock.now(), 1, 2, 3, 4, 5, 6);
+            return true;
+          },
+          raw -> {
+            raw.sampleTs = SpineClock.now();
+            raw.status = 0x70f0fL;
+            return true;
+          });
+      HalPeriodicThread pulser = new HalPeriodicThread("test-pulser", 1.0 / 60, trig::recordTrigger, 0);
+      pulser.start();
+      // Warm-up: the no-receiver send path reaches C2 later than the normal one. MEASURED on PC-WSL:
+      // after 4 s the odometry thread still showed 0-1456 B per 1.5 s window; after 15 s, ten
+      // windows were all 0 B.
+      Thread.sleep(10_000);
+
+      long[] tids = {odom.getPeriodicThread().getThread().getId(), trig.getThread().getId()};
+      boolean[] clean = new boolean[tids.length];
+      StringBuilder report = new StringBuilder();
+      final int nWindows = 4;
+      for (int w = 0; w < nWindows; w++) {
+        long[] before = mx.getThreadAllocatedBytes(tids);
+        Thread.sleep(1500);
+        long[] after = mx.getThreadAllocatedBytes(tids);
+        for (int i = 0; i < tids.length; i++) {
+          clean[i] |= after[i] == before[i];
+          report.append(after[i] - before[i]).append(i == 0 ? "B odom, " : "B trig; ");
+        }
+      }
+      long sentBefore = odom.getRawSentCount();
+      Thread.sleep(200);
+      pulser.stop();
+      System.out.println(
+          "[no receiver] " + report + "sent " + odom.getSentCount() + "/" + odom.getRawSentCount() + "/"
+              + trig.getSentCount() + ", send errors " + odom.getSendErrorCount() + "/"
+              + odom.getRawSendErrorCount() + "/" + trig.getSendErrorCount() + ", tick errors "
+              + odom.getPeriodicThread().getTickErrorCount());
+      assertTrue(odom.getRawSentCount() > sentBefore, "Stream 4 must keep sending");
+      assertTrue(odom.getSentCount() > 1000);
+      assertTrue(trig.getSentCount() > 100);
+      assertEquals(0, odom.getSendErrorCount());
+      assertEquals(0, odom.getRawSendErrorCount());
+      assertEquals(0, trig.getSendErrorCount());
+      assertEquals(0, odom.getPeriodicThread().getTickErrorCount());
+      assertTrue(clean[0] && clean[1], "a sender thread allocated in every window: " + report);
     }
   }
 

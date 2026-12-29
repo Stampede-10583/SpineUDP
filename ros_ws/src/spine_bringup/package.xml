@@ -4,7 +4,7 @@
   <name>spine_bringup</name>
   <version>0.1.0</version>
   <description>Launch files and parameters for the Spine coprocessor: bench (companion + synthetic pose + stats) and Orin production (companion + stats).</description>
-  <maintainer email="jameskorten4@gmail.com">FRC Team 10583</maintainer>
+  <maintainer email="146459441+Lup1n5@users.noreply.github.com">FRC Team 10583</maintainer>
   <license>BSD-3-Clause</license>
 
   <buildtool_depend>ament_cmake</buildtool_depend>

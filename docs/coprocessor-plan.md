@@ -11,6 +11,14 @@
 > - `linkThreadsDoNotAllocateInSteadyState` now requires one clean window per thread out of 5, because a late-JIT one-off was failing the build.
 > - WSL2 needs `FASTDDS_BUILTIN_TRANSPORTS=SHM` for cross-process ROS; `env.sh` sets it.
 >
+> **Further differences between the text below and the code** (found by TavSLAM's audit of `8c90f61`; each checked against the code on 2026-12-08, READ; the code is right):
+> - `LinkEvent` carries a `builtin_interfaces/Time stamp` (Orin time, diagnostics only) and a `controller_timestamp`, not a `header`.
+> - `protocol.hpp` loads and stores byte by byte and moves float64 bits with `std::bit_cast`, not `memcpy`.
+> - Stream 1 restart detection (`OdometryTracker`) uses a 50-packet reorder window plus the cross rules, not just "seq decreased or time went back".
+> - `spine_stats`' `log_dir` defaults to `$SPINE_LOG_DIR`, else `~/.ros/spine_logs`, not `/workspaces/isaac_ros-dev/spine_logs`.
+> - `FusedPose` x, y, theta are in TavSLAM's map frame; the companion applies `field_from_map_*` to reach the field frame.
+> - `AdapterStats` is its own small message (`stamp`, `frames_paired`, `frames_unpaired`), not a `LinkStats`-style message.
+>
 > **Timestamp path (the user's own words):** the UDP node gets the timestamps and trigger numbers from Stream 3 and gives them to an upstream node, which gives them to TavSLAM. TavSLAM computes with that timestamp and outputs it with the fused pose, which is sent out via Stream 2. The companion only copies the 8 bytes: no pairing, no lookup, no Orin clock.
 
 # Spine link: coprocessor (ROS 2) side + bench RIO + doc correction
@@ -51,7 +59,7 @@ The goal is the ROS 2 side of the link, targeting ROS 2 Lyrical Luth on Isaac RO
 
 - `pairing.hpp`, `pair_tolerance_s`, `capture_offset_s`, `orin_rx_time` and `SO_TIMESTAMPNS` are all removed from scope.
 - **Carrier rule:** the float64 travels in a real `float64` field (`spine_interfaces/FusedPose.controller_timestamp`), never in `header.stamp`. `header.stamp` is sec+nanosec, and writing a double into it rounds to the nearest nanosecond.
-- **Adapter scope:** the adapter node is not built here. Its contract is documented in `spine-link.md`, and the synthetic generator plays the adapter+TavSLAM role in test.
+- **Adapter scope:** the adapter is not built here (it is a library in TavSLAM's process, not a ROS node: Aiden, 2026-12-09). Its contract is documented in `spine-link.md`, and the synthetic generator plays the adapter+TavSLAM role in test.
 
 **Local limits:** this Windows machine has no Docker and no ROS. WSL has an Ubuntu 24.04 distro, which can run plain ROS 2 Lyrical for local verification (see Verification).
 
@@ -73,7 +81,7 @@ The goal is the ROS 2 side of the link, targeting ROS 2 Lyrical Luth on Isaac RO
 **`docs/spine-link.md` fixes:**
 - **§0 sources:** replace `OdometrySampler` and `CameraTriggerPulser` with the bench producers. Note that the production swerve sampler and DIO pulser live in the robot project; this repo ships synthetic producers.
 - **§3, the one-true-clock pipeline:**
-  - Pose timestamps are RIO-original. They're attached upstream at the adapter node by an exact frame-count -> trigger-table lookup, before TavSLAM ever sees the frame.
+  - Pose timestamps are RIO-original. They're attached upstream at the adapter by an exact frame-count -> trigger-table lookup, before TavSLAM ever sees the frame.
   - Downstream, nothing may touch, re-derive or round-trip them through `builtin_interfaces/Time`.
   - Replace the current "pair them by time on the Orin's own clock" paragraph, which contradicts this.
   - Add an **adapter contract** subsection: the input is `spine/triggers` (`triggerSeq`, float64), the lookup is exact by frame count with an explicit count->seq alignment, the float64 is carried in a float64 field, and a frame with no matching trigger is dropped, never guessed.

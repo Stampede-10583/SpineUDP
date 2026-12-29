@@ -13,6 +13,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/LinkStats.msg"
   "msg/LinkEvent.msg"
   "msg/AdapterStats.msg"
+  "msg/SessionRow.msg"
   DEPENDENCIES builtin_interfaces
 )
 
