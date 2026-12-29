@@ -2281,5 +2281,756 @@ public final class SpineUDP {
     }
   }
 
+  // ===========================================================================================
+  // Session handshake: controller side (docs/session-handshake.md)
+  // ===========================================================================================
+
+  /**
+   * Field indices and codes of the two NetworkTables {@code int[]} session rows (design section
+   * 9). Every field is an int64; a float64 stamp travels as its exact 64 bits.
+   *
+   * <p>The fault and reason codes mirror the Spine node's core ({@code spine::session} in {@code
+   * ros_ws}); {@link #FAULT_NODE_STALE} is the controller's own.
+   */
+  public static final class SessionRows {
+    /** Row format version, index 0 of both rows. */
+    public static final long VERSION = 1;
+
+    /** Written by the Spine node (through {@code spine_stats}). */
+    public static final String ORIN_TOPIC = "/Spine/Session/orin";
+
+    /** Written by the robot program. */
+    public static final String RIO_TOPIC = "/Spine/Session/rio";
+
+    /** Length of {@code /Spine/Session/orin}. */
+    public static final int ORIN_LENGTH = 14;
+
+    public static final int ORIN_VERSION = 0;
+    public static final int ORIN_SID = 1;
+    public static final int ORIN_HB = 2;
+    public static final int ORIN_STATE = 3;
+    public static final int ORIN_REQ_N = 4;
+    public static final int ORIN_ECHO_RIO_SID = 5;
+    public static final int ORIN_ECHO_RIO_HB = 6;
+    public static final int ORIN_TAVSLAM_INSTANCE = 7;
+    public static final int ORIN_TAVSLAM_CAM_MASK = 8;
+    public static final int ORIN_LIVE_START_SEQ = 9;
+    public static final int ORIN_LIVE_START_BITS = 10;
+    public static final int ORIN_FAILURES = 11;
+    public static final int ORIN_LAST_REASON = 12;
+    public static final int ORIN_FAULT = 13;
+
+    /** Length of {@code /Spine/Session/rio}. */
+    public static final int RIO_LENGTH = 13;
+
+    public static final int RIO_VERSION = 0;
+    public static final int RIO_SID = 1;
+    public static final int RIO_HB = 2;
+    public static final int RIO_STATE = 3;
+    public static final int RIO_ECHO_ORIN_SID = 4;
+    public static final int RIO_ECHO_ORIN_HB = 5;
+    public static final int RIO_ANS_N = 6;
+    public static final int RIO_START_SEQ = 7;
+    public static final int RIO_START_BITS = 8;
+    public static final int RIO_GAP_K = 9;
+    public static final int RIO_ANSWERS_LAST_MINUTE = 10;
+    public static final int RIO_FAULT = 11;
+    public static final int RIO_ENABLED = 12;
+
+    /** Spine node states (design section 4). */
+    public static final long NODE_NOT_READY = 0;
+    public static final long NODE_WAIT_RIO = 1;
+    public static final long NODE_REQUESTING = 2;
+    public static final long NODE_MATCHING = 3;
+    public static final long NODE_CONFIRMING = 4;
+    public static final long NODE_LIVE = 5;
+    public static final long NODE_BACKOFF = 6;
+
+    /** Controller states (design section 9, {@code rio_state}). */
+    public static final long RIO_WAIT_ORIN = 0;
+    public static final long RIO_GAP_PENDING = 1;
+    public static final long RIO_ANSWERED = 2;
+    public static final long RIO_LIVE = 3;
+    public static final long RIO_LOST = 4;
+
+    /** Fault codes. 1-4 and 10-13 are the node's; 20 is the controller's own. */
+    public static final long FAULT_NONE = 0;
+    public static final long FAULT_FAILURES = 1;
+    public static final long FAULT_NO_SESSION = 2;
+    public static final long FAULT_CAP_REACHED = 3;
+    public static final long FAULT_TAVSLAM_NOT_READY = 4;
+    public static final long FAULT_RING_FULL = 10;
+    public static final long FAULT_RING_STALE_CONSUMER = 11;
+    public static final long FAULT_RING_VERSION = 12;
+    public static final long FAULT_RING_STALE_PRODUCER = 13;
+    /** The node's heartbeat has not risen for {@link SessionConfig#faultSeconds()}. */
+    public static final long FAULT_NODE_STALE = 20;
+
+    private static final String[] kReasonNames = {
+      "NONE", "NO_ANSWER", "BITS_MISMATCH", "NO_GAP", "TOO_OLD", "ANSWER_CHANGED", "NOT_FOUND",
+      "NO_LOCK", "CONFIRM_TIMEOUT", "RIO_NOT_LIVE", "SESSION_DROPPED", "ECHO_TIMEOUT",
+      "TAVSLAM_REQUEST", "STREAM3_RESTART", "RIO_RESTART", "TAVSLAM_RESTART", "RIO_STALE",
+      "TAVSLAM_STALE"
+    };
+
+    /**
+     * Returns a fault code's name, for the operator warning. Never allocates.
+     *
+     * @param code a fault code
+     * @return its name, or {@code UNKNOWN}
+     */
+    public static String faultName(long code) {
+      if (code == FAULT_NONE) {
+        return "NONE";
+      } else if (code == FAULT_FAILURES) {
+        return "FAILURES";
+      } else if (code == FAULT_NO_SESSION) {
+        return "NO_SESSION";
+      } else if (code == FAULT_CAP_REACHED) {
+        return "CAP_REACHED";
+      } else if (code == FAULT_TAVSLAM_NOT_READY) {
+        return "TAVSLAM_NOT_READY";
+      } else if (code == FAULT_RING_FULL) {
+        return "RING_FULL";
+      } else if (code == FAULT_RING_STALE_CONSUMER) {
+        return "RING_STALE_CONSUMER";
+      } else if (code == FAULT_RING_VERSION) {
+        return "RING_VERSION";
+      } else if (code == FAULT_RING_STALE_PRODUCER) {
+        return "RING_STALE_PRODUCER";
+      } else if (code == FAULT_NODE_STALE) {
+        return "NODE_STALE";
+      }
+      return "UNKNOWN";
+    }
+
+    /**
+     * Returns a node failure reason's name (the node row's {@code last_reason}). Never allocates.
+     *
+     * @param code a reason code
+     * @return its name, or {@code UNKNOWN}
+     */
+    public static String reasonName(long code) {
+      return code >= 0 && code < kReasonNames.length ? kReasonNames[(int) code] : "UNKNOWN";
+    }
+
+    private SessionRows() {}
+  }
+
+  /**
+   * Controller-side session timing. Every value is a PLACEHOLDER except the heartbeat period and
+   * the timeout (Aiden, 2026-12-09).
+   *
+   * @param heartbeatPeriodSeconds the controller row's heartbeat grid (T_hb)
+   * @param timeoutSeconds the node is stale when its heartbeat has not changed for this long (T_to)
+   * @param answerCap most requests answered in any {@code answerCapWindowSeconds}, in total
+   * @param answerCapWindowSeconds the cap's window
+   * @param gapK trigger ticks skipped before the start trigger S
+   * @param faultSeconds the node heartbeat must be stale this long before {@link
+   *     SessionRows#FAULT_NODE_STALE}
+   */
+  public record SessionConfig(
+      double heartbeatPeriodSeconds,
+      double timeoutSeconds,
+      int answerCap,
+      double answerCapWindowSeconds,
+      int gapK,
+      double faultSeconds) {
+    /** T_hb 0.1 s, T_to 0.5 s, 6 answers per 60 s, k = 2, fault after 10 s. */
+    public static final SessionConfig DEFAULT = new SessionConfig(0.1, 0.5, 6, 60.0, 2, 10.0);
+
+    /** Validates the configuration. */
+    public SessionConfig {
+      if (!(heartbeatPeriodSeconds > 0.0 && heartbeatPeriodSeconds < 10.0)) {
+        throw new IllegalArgumentException("heartbeatPeriodSeconds out of range");
+      }
+      if (!(timeoutSeconds > heartbeatPeriodSeconds && timeoutSeconds < 60.0)) {
+        throw new IllegalArgumentException("timeoutSeconds must exceed the heartbeat period");
+      }
+      if (answerCap < 1 || answerCap > 64) {
+        throw new IllegalArgumentException("answerCap must be 1..64");
+      }
+      if (!(answerCapWindowSeconds > 0.0 && answerCapWindowSeconds < 3600.0)) {
+        throw new IllegalArgumentException("answerCapWindowSeconds out of range");
+      }
+      if (gapK < 1 || gapK > 16) {
+        throw new IllegalArgumentException("gapK must be 1..16");
+      }
+      if (!(faultSeconds > 0.0 && faultSeconds < 3600.0)) {
+        throw new IllegalArgumentException("faultSeconds out of range");
+      }
+    }
+  }
+
+  /**
+   * Single-writer seqlock that hands the start trigger from the pulser thread to the main loop:
+   * the request token, the start trigger's {@code triggerSeq} and the exact 64 bits of its stamp.
+   * Same protocol as {@link TriggerRing}. Wait-free for the writer, no allocation on either side.
+   */
+  public static final class SessionStartHandoff {
+    private static final VarHandle VERSION;
+    private static final VarHandle TOKEN;
+    private static final VarHandle SEQ;
+    private static final VarHandle BITS;
+
+    static {
+      try {
+        MethodHandles.Lookup lookup = MethodHandles.lookup();
+        VERSION = lookup.findVarHandle(SessionStartHandoff.class, "m_version", long.class);
+        TOKEN = lookup.findVarHandle(SessionStartHandoff.class, "m_token", long.class);
+        SEQ = lookup.findVarHandle(SessionStartHandoff.class, "m_seq", long.class);
+        BITS = lookup.findVarHandle(SessionStartHandoff.class, "m_bits", long.class);
+      } catch (ReflectiveOperationException e) {
+        throw new ExceptionInInitializerError(e);
+      }
+    }
+
+    @SuppressWarnings("unused") // accessed through VERSION
+    private long m_version; // even: stable; odd: write in progress; 0: nothing published
+
+    @SuppressWarnings("unused") // accessed through TOKEN
+    private long m_token;
+
+    @SuppressWarnings("unused") // accessed through SEQ
+    private long m_seq;
+
+    @SuppressWarnings("unused") // accessed through BITS
+    private long m_bits;
+
+    /**
+     * Publishes one start. Single writer thread (the pulser) only.
+     *
+     * @param token the request token from {@link SessionStartGate#arm()}
+     * @param triggerSeq the start trigger's {@code triggerSeq}
+     * @param stampBits {@code Double.doubleToRawLongBits} of its stamp
+     */
+    public void publish(long token, long triggerSeq, long stampBits) {
+      long v = (long) VERSION.getOpaque(this);
+      VERSION.setOpaque(this, v + 1); // odd: write in progress
+      VarHandle.storeStoreFence();
+      TOKEN.setOpaque(this, token);
+      SEQ.setOpaque(this, triggerSeq);
+      BITS.setOpaque(this, stampBits);
+      VERSION.setRelease(this, v + 2);
+    }
+
+    /**
+     * Returns the current version without reading the payload: unchanged means nothing new.
+     *
+     * @return the version, 0 before the first publish
+     */
+    public long version() {
+      return (long) VERSION.getAcquire(this);
+    }
+
+    /**
+     * Copies a consistent snapshot into {@code dst}: token, triggerSeq, stamp bits.
+     *
+     * @param dst at least three longs
+     * @return the snapshot's version, 0 if nothing was published yet
+     */
+    public long read(long[] dst) {
+      while (true) {
+        long v1 = (long) VERSION.getAcquire(this);
+        if ((v1 & 1L) != 0) {
+          Thread.onSpinWait();
+          continue;
+        }
+        long token = (long) TOKEN.getOpaque(this);
+        long seq = (long) SEQ.getOpaque(this);
+        long bits = (long) BITS.getOpaque(this);
+        VarHandle.loadLoadFence(); // the copy above completes before re-reading the version
+        if ((long) VERSION.getOpaque(this) == v1) {
+          dst[0] = token;
+          dst[1] = seq;
+          dst[2] = bits;
+          return v1;
+        }
+      }
+    }
+  }
+
+  /**
+   * The trigger pulser's session hook: the deliberate gap before a start trigger (design section
+   * 3).
+   *
+   * <p>The main loop {@link #arm()}s a request through a volatile. On its next tick the pulser
+   * skips exactly k ticks ({@link #skipTick()} returns true: no pulse, no {@code recordTrigger}, no
+   * minimum-interval bookkeeping), so {@code triggerSeq} stays consecutive over the pulses actually
+   * fired. The next tick fires S as an ordinary trigger, and {@link #afterTrigger} publishes (token,
+   * S, stamp bits) through a {@link SessionStartHandoff}, so the answer exists only after S fired.
+   * A re-arm during a gap keeps the gap (still exactly k skips) and answers the newest request.
+   *
+   * <p>{@link #skipTick()} and {@link #afterTrigger} belong to the pulser thread, {@link #arm()} to
+   * the main loop. Allocation-free.
+   */
+  public static final class SessionStartGate {
+    private final int m_k;
+    private final SessionStartHandoff m_handoff;
+    private final Counter m_skipped = new Counter();
+
+    private volatile long m_armedToken; // written by the main loop only
+
+    // Pulser thread only.
+    private long m_seenToken;
+    private long m_currentToken;
+    private int m_skipsLeft;
+    private boolean m_anyTrigger;
+
+    /**
+     * @param k ticks to skip before S
+     * @param handoff where S is published
+     */
+    public SessionStartGate(int k, SessionStartHandoff handoff) {
+      if (k < 1) {
+        throw new IllegalArgumentException("k must be >= 1");
+      }
+      m_k = k;
+      m_handoff = handoff;
+    }
+
+    /**
+     * Arms a new start. Main loop only.
+     *
+     * @return the request token the pulser will publish with S (never 0)
+     */
+    public long arm() {
+      long token = m_armedToken + 1;
+      m_armedToken = token;
+      return token;
+    }
+
+    /**
+     * Pulser thread, at the start of every tick.
+     *
+     * @return true to skip this tick entirely: no pulse, no trigger recorded
+     */
+    public boolean skipTick() {
+      if (!m_anyTrigger) {
+        // S must have an S-1 before its gap, or the node can't check the gap (TOO_OLD) and the
+        // start costs a back-off: the run's first trigger is never made S (checker, 2026-12-13).
+        return false;
+      }
+      long armed = m_armedToken;
+      if (armed != m_seenToken) {
+        m_seenToken = armed;
+        if (m_currentToken == 0) {
+          m_skipsLeft = m_k; // a new gap
+        }
+        m_currentToken = armed;
+      }
+      if (m_skipsLeft > 0) {
+        m_skipsLeft--;
+        m_skipped.increment();
+        return true;
+      }
+      return false;
+    }
+
+    /**
+     * Pulser thread, right after a trigger was recorded on a tick that was not skipped.
+     *
+     * @param triggerSeq the {@code triggerSeq} {@code recordTrigger} returned
+     * @param stamp the trigger's stamp
+     */
+    public void afterTrigger(long triggerSeq, double stamp) {
+      m_anyTrigger = true;
+      if (m_currentToken != 0) {
+        m_handoff.publish(m_currentToken, triggerSeq, Double.doubleToRawLongBits(stamp));
+        m_currentToken = 0;
+      }
+    }
+
+    /** @return ticks skipped so far, safe from any thread */
+    public long getSkippedCount() {
+      return m_skipped.get();
+    }
+  }
+
+  /**
+   * The controller end of the session handshake (design sections 3, 7 and 9): a pure state
+   * machine owned by the main loop.
+   *
+   * <p>Each loop the caller passes the node's row (null or short when absent) and the time from
+   * {@link SpineClock}; the responder never reads a clock. It answers a request from a fresh node
+   * by arming the pulser's {@link SessionStartGate}, publishes the answer only after S has fired,
+   * and goes LIVE when the node's row shows LIVE for exactly this answer. {@link #allowsPose}
+   * is the controller's gate (layer 3). A fault is information only: nothing here touches the
+   * pulser's enable, odometry or the robot.
+   *
+   * <p>States: WAIT_ORIN, GAP_PENDING, ANSWERED, LIVE, LOST ({@link SessionRows}). The node is
+   * fresh when its heartbeat changed within the timeout; the first row only seeds it. A stale node
+   * moves ANSWERED and LIVE to LOST, anything else to WAIT_ORIN. A request is a node row in
+   * REQUESTING whose (orin_sid, req_n) differs from the last one accepted; at most {@code
+   * answerCap} are answered per window, the rest are ignored and counted.
+   *
+   * <p>No allocation in {@link #update}; the row array is preallocated and reused.
+   */
+  public static final class SessionResponder {
+    private final SessionConfig m_cfg;
+    private final long m_rioSid;
+    private final SessionStartHandoff m_handoff = new SessionStartHandoff();
+    private final SessionStartGate m_gate;
+    private final long[] m_row = new long[SessionRows.RIO_LENGTH];
+    private final long[] m_scratch = new long[3];
+    private final double[] m_answerTimes;
+
+    private boolean m_started;
+    private double m_firstNow;
+    private double m_lastNow;
+    private double m_nextHb;
+    private long m_hb;
+    private long m_state = SessionRows.RIO_WAIT_ORIN;
+
+    private boolean m_nodeSeen;
+    private boolean m_nodeFreshEver;
+    private long m_nodeHb;
+    private double m_nodeHbChangedAt;
+    private boolean m_nodeFresh;
+    private long m_nodeFault;
+    private long m_nodeFailures;
+    private long m_nodeLastReason;
+
+    private long m_lastReqN;
+    private long m_lastReqSid;
+    private long m_pendingToken;
+    private long m_pendingN;
+    private long m_pendingSid;
+    private long m_handoffVersion;
+    private int m_answerHead;
+    private long m_answers;
+    private long m_refused;
+    private long m_lastRefusedN;
+    private long m_lastRefusedSid;
+
+    private long m_ansN;
+    private long m_startSeq = -1;
+    private long m_startBits;
+    private double m_startStamp = Double.NaN;
+    private long m_echoSid;
+    private long m_echoHb;
+
+    private long m_fault;
+    private boolean m_faultChanged;
+    private boolean m_changed;
+    private boolean m_enabled;
+    private long m_clockBackwards;
+
+    /**
+     * Builds a responder with a random session id.
+     *
+     * @param cfg timing
+     */
+    public SessionResponder(SessionConfig cfg) {
+      this(cfg, new java.security.SecureRandom().nextLong());
+    }
+
+    /**
+     * Builds a responder whose session id is drawn from {@code seed}, for tests.
+     *
+     * @param cfg timing
+     * @param seed seeds the session id
+     */
+    public SessionResponder(SessionConfig cfg, long seed) {
+      m_cfg = cfg;
+      java.util.SplittableRandom rng = new java.util.SplittableRandom(seed);
+      long sid;
+      do {
+        sid = rng.nextLong();
+      } while (sid == 0);
+      m_rioSid = sid;
+      m_gate = new SessionStartGate(cfg.gapK(), m_handoff);
+      m_answerTimes = new double[cfg.answerCap()];
+      java.util.Arrays.fill(m_answerTimes, Double.NEGATIVE_INFINITY);
+      fillRow();
+      m_changed = true;
+    }
+
+    /**
+     * One main-loop step.
+     *
+     * @param orinRow the node's row, or null (or short, or a wrong version) when absent
+     * @param now controller time from {@link SpineClock}, s
+     */
+    public void update(long[] orinRow, double now) {
+      if (!m_started) {
+        m_started = true;
+        m_firstNow = now;
+        m_lastNow = now;
+        m_nextHb = now;
+      }
+      if (now < m_lastNow) {
+        m_clockBackwards++;
+        now = m_lastNow; // never a negative duration
+      }
+      m_lastNow = now;
+
+      final double hbPeriod = m_cfg.heartbeatPeriodSeconds();
+      if (now >= m_nextHb) {
+        m_hb++;
+        // On the grid normally; after a jump, re-anchor instead of bursting.
+        m_nextHb = now >= m_nextHb + hbPeriod ? now + hbPeriod : m_nextHb + hbPeriod;
+      }
+
+      final boolean valid =
+          orinRow != null
+              && orinRow.length >= SessionRows.ORIN_LENGTH
+              && orinRow[SessionRows.ORIN_VERSION] == SessionRows.VERSION;
+      if (valid) {
+        long hb = orinRow[SessionRows.ORIN_HB];
+        if (!m_nodeSeen) {
+          m_nodeSeen = true; // the first row only seeds
+          m_nodeHb = hb;
+        } else if (hb != m_nodeHb) {
+          m_nodeHb = hb;
+          m_nodeHbChangedAt = now;
+          m_nodeFreshEver = true;
+        }
+        if (m_echoSid != 0 && orinRow[SessionRows.ORIN_SID] == m_echoSid) {
+          m_echoHb = hb;
+        }
+      }
+      m_nodeFresh = m_nodeFreshEver && now - m_nodeHbChangedAt < m_cfg.timeoutSeconds();
+
+      if (!m_nodeFresh) {
+        if (m_state == SessionRows.RIO_ANSWERED || m_state == SessionRows.RIO_LIVE) {
+          m_state = SessionRows.RIO_LOST;
+        } else if (m_state == SessionRows.RIO_GAP_PENDING) {
+          m_state = SessionRows.RIO_WAIT_ORIN;
+        }
+      }
+
+      if (m_handoff.version() != m_handoffVersion) {
+        m_handoffVersion = m_handoff.read(m_scratch);
+        if (m_state == SessionRows.RIO_GAP_PENDING && m_scratch[0] == m_pendingToken) {
+          m_ansN = m_pendingN;
+          m_echoSid = m_pendingSid;
+          m_echoHb = valid && orinRow[SessionRows.ORIN_SID] == m_pendingSid ? m_nodeHb : 0;
+          m_startSeq = m_scratch[1];
+          m_startBits = m_scratch[2];
+          m_startStamp = Double.longBitsToDouble(m_startBits);
+          m_state = SessionRows.RIO_ANSWERED;
+        }
+      }
+
+      if (m_nodeFresh && valid) {
+        m_nodeFault = orinRow[SessionRows.ORIN_FAULT];
+        m_nodeFailures = orinRow[SessionRows.ORIN_FAILURES];
+        m_nodeLastReason = orinRow[SessionRows.ORIN_LAST_REASON];
+        if (m_state == SessionRows.RIO_LOST) {
+          m_state = SessionRows.RIO_WAIT_ORIN;
+        }
+        long nodeState = orinRow[SessionRows.ORIN_STATE];
+        long reqN = orinRow[SessionRows.ORIN_REQ_N];
+        long sid = orinRow[SessionRows.ORIN_SID];
+        boolean newRequest =
+            nodeState == SessionRows.NODE_REQUESTING
+                && reqN > 0
+                && sid != 0
+                && (reqN != m_lastReqN || sid != m_lastReqSid);
+        if (newRequest) {
+          if (answerAllowed(now)) {
+            m_lastReqN = reqN;
+            m_lastReqSid = sid;
+            m_pendingN = reqN;
+            m_pendingSid = sid;
+            m_pendingToken = m_gate.arm();
+            m_answerTimes[m_answerHead] = now;
+            m_answerHead = m_answerHead + 1 == m_answerTimes.length ? 0 : m_answerHead + 1;
+            m_answers++;
+            m_state = SessionRows.RIO_GAP_PENDING;
+          } else if (reqN != m_lastRefusedN || sid != m_lastRefusedSid) {
+            m_lastRefusedN = reqN;
+            m_lastRefusedSid = sid;
+            m_refused++;
+          }
+        } else if (m_state == SessionRows.RIO_ANSWERED || m_state == SessionRows.RIO_LIVE) {
+          boolean live =
+              nodeState == SessionRows.NODE_LIVE
+                  && orinRow[SessionRows.ORIN_ECHO_RIO_SID] == m_rioSid
+                  && sid == m_echoSid
+                  && reqN == m_ansN
+                  && orinRow[SessionRows.ORIN_LIVE_START_SEQ] == m_startSeq
+                  && orinRow[SessionRows.ORIN_LIVE_START_BITS] == m_startBits;
+          if (live) {
+            m_state = SessionRows.RIO_LIVE;
+          } else if (m_state == SessionRows.RIO_LIVE) {
+            m_state = SessionRows.RIO_WAIT_ORIN; // the node ended this session
+          }
+        }
+      }
+
+      double staleSince = m_nodeFreshEver ? m_nodeHbChangedAt : m_firstNow;
+      long fault =
+          !m_nodeFresh && now - staleSince >= m_cfg.faultSeconds()
+              ? SessionRows.FAULT_NODE_STALE
+              : m_nodeFault;
+      if (fault != m_fault) {
+        m_fault = fault;
+        m_faultChanged = true;
+      }
+
+      fillRow();
+    }
+
+    private boolean answerAllowed(double now) {
+      // The ring holds the last answerCap answer times; the oldest sits at the head.
+      return !(now - m_answerTimes[m_answerHead] < m_cfg.answerCapWindowSeconds());
+    }
+
+    private long answersInWindow() {
+      int count = 0;
+      for (double t : m_answerTimes) {
+        if (m_lastNow - t < m_cfg.answerCapWindowSeconds()) {
+          count++;
+        }
+      }
+      return count;
+    }
+
+    private void fillRow() {
+      set(SessionRows.RIO_VERSION, SessionRows.VERSION);
+      set(SessionRows.RIO_SID, m_rioSid);
+      set(SessionRows.RIO_HB, m_hb);
+      set(SessionRows.RIO_STATE, m_state);
+      set(SessionRows.RIO_ECHO_ORIN_SID, m_echoSid);
+      set(SessionRows.RIO_ECHO_ORIN_HB, m_echoHb);
+      set(SessionRows.RIO_ANS_N, m_ansN);
+      set(SessionRows.RIO_START_SEQ, m_startSeq);
+      set(SessionRows.RIO_START_BITS, m_startBits);
+      set(SessionRows.RIO_GAP_K, m_cfg.gapK());
+      set(SessionRows.RIO_ANSWERS_LAST_MINUTE, answersInWindow());
+      set(SessionRows.RIO_FAULT, m_fault);
+      set(SessionRows.RIO_ENABLED, m_enabled ? 1 : 0);
+    }
+
+    private void set(int index, long value) {
+      if (m_row[index] != value) {
+        m_row[index] = value;
+        m_changed = true;
+      }
+    }
+
+    /**
+     * The controller's pose gate (design section 7, layer 3).
+     *
+     * @param timestamp a Stream 2 pose's controller timestamp
+     * @return true only while LIVE and for a pose stamped at or after S
+     */
+    public boolean allowsPose(double timestamp) {
+      return m_state == SessionRows.RIO_LIVE && timestamp >= m_startStamp;
+    }
+
+    /**
+     * Records whether the robot is enabled, published as information only. Never read by a gate.
+     *
+     * @param enabled whether the robot is enabled
+     */
+    public void setEnabledInfo(boolean enabled) {
+      m_enabled = enabled;
+    }
+
+    /**
+     * Returns true once after any field of the controller row changed.
+     *
+     * @return whether the row changed since the last call
+     */
+    public boolean takeChanged() {
+      boolean c = m_changed;
+      m_changed = false;
+      return c;
+    }
+
+    /**
+     * Returns true once after the fault code changed, for the operator warning.
+     *
+     * @return whether the fault changed since the last call
+     */
+    public boolean faultChangedSinceLastCheck() {
+      boolean c = m_faultChanged;
+      m_faultChanged = false;
+      return c;
+    }
+
+    /**
+     * Returns the controller row, reused on every update. Do not modify it.
+     *
+     * @return the {@code /Spine/Session/rio} value
+     */
+    public long[] row() {
+      return m_row;
+    }
+
+    /** @return the pulser hook to pass to the trigger pulser */
+    public SessionStartGate pulserHook() {
+      return m_gate;
+    }
+
+    /** @return the controller state, one of {@code SessionRows.RIO_*} */
+    public long state() {
+      return m_state;
+    }
+
+    /** @return the fault code, {@link SessionRows#FAULT_NONE} when none */
+    public long fault() {
+      return m_fault;
+    }
+
+    /** @return the node's failure count, from its last fresh row */
+    public long nodeFailures() {
+      return m_nodeFailures;
+    }
+
+    /** @return the node's last failure reason, from its last fresh row */
+    public long nodeLastReason() {
+      return m_nodeLastReason;
+    }
+
+    /** @return whether the node's heartbeat changed within the timeout */
+    public boolean nodeFresh() {
+      return m_nodeFresh;
+    }
+
+    /** @return this program's session id, nonzero */
+    public long rioSid() {
+      return m_rioSid;
+    }
+
+    /** @return the answered request number, 0 for none */
+    public long answeredN() {
+      return m_ansN;
+    }
+
+    /** @return S, the start trigger's {@code triggerSeq}, -1 for none */
+    public long startSeq() {
+      return m_startSeq;
+    }
+
+    /** @return S's stamp, NaN for none */
+    public double startStamp() {
+      return m_startStamp;
+    }
+
+    /** @return requests answered so far */
+    public long answerCount() {
+      return m_answers;
+    }
+
+    /** @return distinct requests ignored because of the answer cap */
+    public long refusedCount() {
+      return m_refused;
+    }
+
+    /** @return updates whose time was earlier than the previous one */
+    public long clockBackwardsCount() {
+      return m_clockBackwards;
+    }
+
+    /** @return the configuration */
+    public SessionConfig config() {
+      return m_cfg;
+    }
+  }
+
   private SpineUDP() {}
 }

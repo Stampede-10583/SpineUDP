@@ -10,12 +10,22 @@
 // Time: it never generates a protocol timestamp. Every controller_timestamp it publishes is a
 // trigger's float64, copied. The Orin steady clock only schedules releases (simulated latency).
 //
+// fake_tavslam_shm = true (session integration test and bench): it also plays TavSLAM's side of
+// the shared-memory rings. It reads /spine.data and /spine.session with the reference consumer
+// (shm_reference_consumer.hpp), keeps its own trigger table from the Stream 3 records, writes its
+// status row to /tavslam.session every 0.1 s (ready, and FOUND/NOT_FOUND for a pending start,
+// checked against its OWN table: equal stamp bits and a gap of at least 1.5 periods before S), and
+// writes poses to /tavslam.pose instead of fused_pose, only while the session row says live = 1 for
+// this instance and the pose's trigger is >= start_seq (TavSLAM's withholding rule, R17-10).
+//
 // Fault injection (all probabilities per trigger):
 //   drop_probability     no result at all (a frame the pipeline lost)
 //   invalid_probability  FusedPose with valid = false (no fix)
 //   stale_probability    result held back stale_delay_s, past the companion's max_age_s
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -24,6 +34,8 @@
 #include <memory>
 #include <optional>
 #include <random>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 #include "rclcpp/rclcpp.hpp"
@@ -31,7 +43,11 @@
 #include "spine_interfaces/msg/fused_pose.hpp"
 #include "spine_interfaces/msg/spine_odometry.hpp"
 #include "spine_interfaces/msg/spine_trigger.hpp"
+#include "spine_link/ring_ports.hpp"
+#include "spine_link/ring_records.hpp"
 #include "spine_link/se2.hpp"
+#include "spine_link/session_rows.hpp"
+#include "spine_link/shm_reference_consumer.hpp"
 
 namespace spine
 {
@@ -63,6 +79,15 @@ public:
     const auto seed = declare_parameter<std::int64_t>("seed", 10583);
     rng_.seed(seed != 0 ? static_cast<std::uint64_t>(seed) : std::random_device{}());
 
+    fake_tavslam_ = declare_parameter("fake_tavslam_shm", false);
+    const auto prefix = declare_parameter("ring_name_prefix", std::string(""));
+    fake_ready_ = declare_parameter("fake_tavslam_ready", true);
+    // Tests only: a TavSLAM that ignores the session and sends every pose, so that only the
+    // companion's own Stream 2 gate (layer 2) stands between it and the RIO.
+    fake_ignore_live_ = declare_parameter("fake_tavslam_ignore_live", false);
+    if (fake_tavslam_) {
+      start_fake_tavslam(prefix);
+    }
     pose_pub_ = create_publisher<msg::FusedPose>("fused_pose", rclcpp::QoS(32));
     odom_sub_ = create_subscription<msg::SpineOdometry>(
       "spine/odometry", rclcpp::QoS(200),
@@ -162,9 +187,147 @@ private:
     std::stable_sort(pending_.begin(), pending_.end(),
       [](const Pending & a, const Pending & b) {return a.due < b.due;});
     while (!pending_.empty() && pending_.front().due <= now) {
-      pose_pub_->publish(std::make_unique<msg::FusedPose>(pending_.front().pose));
+      if (fake_tavslam_) {
+        publish_shm_pose(pending_.front().pose);
+      } else {
+        pose_pub_->publish(std::make_unique<msg::FusedPose>(pending_.front().pose));
+      }
       pending_.pop_front();
     }
+    if (fake_tavslam_) {
+      fake_tavslam_tick();
+    }
+  }
+
+  // ---------------------------------------------------------------------------------------
+  // Fake TavSLAM over the shared-memory rings (all on the executor thread: one thread per ring)
+  // ---------------------------------------------------------------------------------------
+  struct RingHandler
+  {
+    SyntheticPoseNode * self;
+    void on_stream3(const protocol::TriggerPacket &) {}
+    void on_trigger(std::int64_t seq, double ts) {self->fake_on_trigger(seq, ts);}
+    void on_stream4(const protocol::RawOdometryPacket &) {}
+    void on_session_row(const session::SpineSessionRow & r) {self->session_row_ = r;}
+    void on_gap(shm::ReferenceConsumer<RingHandler>::Ring, const shm::ReadResult &, bool)
+    {
+      self->fake_table_.clear();  // a gap: drop stream state (the consumer raises request_n)
+      ++self->gaps_;
+    }
+  };
+
+  static std::int64_t mono_ns()
+  {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count();
+  }
+
+  void start_fake_tavslam(const std::string & prefix)
+  {
+    auto name = [&prefix](const char * base) {
+        return prefix.empty() ? std::string(base) : "/" + prefix + std::string(base + 1);
+      };
+    names_[0] = name(ring::kDataRing);
+    names_[1] = name(ring::kSpineSessionRing);
+    names_[2] = name(ring::kTavslamSessionRing);
+    names_[3] = name(ring::kTavslamPoseRing);
+    shm::ReferenceConsumerConfig cfg;
+    cfg.data_name = names_[0].c_str();
+    cfg.session_name = names_[1].c_str();
+    // Ids come from std::random_device, never from the pose-noise seed: a restart that reused
+    // them was invisible to the companion (hardware check 2026-12-14).
+    std::mt19937_64 ids(shm::detail::random_seed());
+    cfg.seed = ids() | 1u;
+    handler_ = std::make_unique<RingHandler>(RingHandler{this});
+    consumer_ = std::make_unique<shm::ReferenceConsumer<RingHandler>>(*handler_, cfg);
+    status_ring_ = std::make_unique<shm::ProducerPort>(names_[2].c_str(),
+      static_cast<std::uint32_t>(ring::kSessionSlotPayload),
+      static_cast<std::uint32_t>(ring::kSessionCapacity), 500'000'000, 100'000'000);
+    pose_ring_ = std::make_unique<shm::ProducerPort>(names_[3].c_str(),
+      static_cast<std::uint32_t>(ring::kPoseSlotPayload),
+      static_cast<std::uint32_t>(ring::kPoseCapacity), 500'000'000, 100'000'000);
+    instance_ = ids() | 1u;
+    const auto now = mono_ns();
+    if (!status_ring_->open(ids() | 1u, now) || !pose_ring_->open(ids() | 1u, now)) {
+      throw std::runtime_error("fake TavSLAM: cannot create " + names_[2] + " / " + names_[3]);
+    }
+    next_status_ns_ = now;
+  }
+
+  void fake_on_trigger(std::int64_t seq, double ts)
+  {
+    if (!fake_table_.empty() && seq <= fake_table_.rbegin()->first) {
+      fake_table_.clear();  // triggerSeq went backwards: a new RIO run, as TavSLAM resets
+    }
+    fake_table_[seq] = ts;
+    while (fake_table_.size() > 256) {
+      fake_table_.erase(fake_table_.begin());
+    }
+  }
+
+  void fake_tavslam_tick()
+  {
+    const auto now = mono_ns();
+    consumer_->poll(now);
+    pose_ring_->tick(now);
+    if (now < next_status_ns_) {
+      return;
+    }
+    next_status_ns_ = now + 100'000'000;
+    session::TavslamStatusRow st;
+    st.tavslam_instance = instance_;
+    st.counter = ++status_counter_;
+    st.ready = fake_ready_ ? 1 : 0;
+    st.ready_cam_mask = 0x1;
+    st.locked_cam_mask = 0x1;
+    consumer_->fill_status(st);
+    // Confirm the pending start against OUR table (TavSLAM's FOUND rule, simplified: S with equal
+    // bits and a gap of at least 1.5 periods before it).
+    const auto & r = session_row_;
+    if (r.start_seq >= 0 && r.session_n > 0) {
+      st.matched_session_n = r.session_n;
+      st.matched_orin_sid = r.orin_sid;
+      st.matched_start_seq = r.start_seq;
+      const auto s = fake_table_.find(r.start_seq);
+      const auto p = fake_table_.find(r.start_seq - 1);
+      if (s == fake_table_.end() || p == fake_table_.end()) {
+        st.match_outcome = static_cast<std::uint8_t>(session::MatchOutcome::kPending);
+      } else {
+        st.matched_start_stamp_bits = std::bit_cast<std::uint64_t>(s->second);
+        const bool gap = s->second - p->second >= 1.5 / 60.0;
+        st.match_outcome = static_cast<std::uint8_t>(
+          gap ? session::MatchOutcome::kFound : session::MatchOutcome::kNotFound);
+      }
+    }
+    std::array<std::uint8_t, session::kTavRowSize> buf{};
+    if (session::encode_tavslam_status_row(st, buf.data(), buf.size())) {
+      status_ring_->write(ring::kTavslamStatusRow, buf.data(),
+        static_cast<std::uint16_t>(buf.size()), now);
+    }
+  }
+
+  void publish_shm_pose(const msg::FusedPose & m)
+  {
+    const auto & r = session_row_;
+    // TavSLAM withholds unless the session it reads is LIVE for this instance and the pose's
+    // trigger is S or later (R17-10).
+    if (!fake_ignore_live_ &&
+      (!r.live || r.for_tavslam_instance != instance_ || m.trigger_seq < r.start_seq))
+    {
+      ++withheld_not_live_;
+      return;
+    }
+    ring::FusedPoseRecord rec;
+    rec.controller_timestamp = m.controller_timestamp;  // the trigger's float64, copied
+    rec.trigger_seq = m.trigger_seq;
+    rec.x = m.x;
+    rec.y = m.y;
+    rec.theta = m.theta;
+    rec.valid = m.valid;
+    std::array<std::uint8_t, ring::kPoseRecSize> buf{};
+    ring::encode_fused_pose(rec, buf.data());
+    pose_ring_->write(ring::kFusedPose, buf.data(), static_cast<std::uint16_t>(buf.size()),
+      mono_ns());
   }
 
   std::optional<OdomSample> nearest_odometry(double ts) const
@@ -227,6 +390,22 @@ private:
   std::optional<double> last_trigger_ts_;
   Pose2 wander_;
   std::deque<Pending> pending_;
+
+  bool fake_tavslam_ = false;
+  bool fake_ready_ = true;
+  bool fake_ignore_live_ = false;
+  std::array<std::string, 4> names_;
+  std::unique_ptr<RingHandler> handler_;
+  std::unique_ptr<shm::ReferenceConsumer<RingHandler>> consumer_;
+  std::unique_ptr<shm::ProducerPort> status_ring_;
+  std::unique_ptr<shm::ProducerPort> pose_ring_;
+  std::map<std::int64_t, double> fake_table_;
+  session::SpineSessionRow session_row_{};
+  std::uint64_t instance_ = 0;
+  std::uint64_t status_counter_ = 0;
+  std::uint64_t gaps_ = 0;
+  std::uint64_t withheld_not_live_ = 0;
+  std::int64_t next_status_ns_ = 0;
 
   rclcpp::Publisher<msg::FusedPose>::SharedPtr pose_pub_;
   rclcpp::Subscription<msg::SpineOdometry>::SharedPtr odom_sub_;

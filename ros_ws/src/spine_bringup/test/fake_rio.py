@@ -9,6 +9,7 @@ run can start with no triggers or pause the triggers while "disabled", to exerci
 companion's trigger stall check.
 """
 
+import random
 import socket
 import struct
 import threading
@@ -43,6 +44,7 @@ class FakeRio:
         self.raw_junk_sent = 0
         self.raw_seq_gap = 0              # Stream 4 seq values skipped on purpose
         self.trigger_pauses = 0           # pauses long enough to be a stall (incl. a no-trigger start)
+        self.session = None               # a FakeRioSession, if the handshake is exercised
         self._stop = threading.Event()
         self._rx_thread = threading.Thread(target=self._receive, daemon=True)
 
@@ -94,6 +96,8 @@ class FakeRio:
         reporting the robot disabled, as a pulser gated on enable would behave.
         """
         self._rx_thread.is_alive() or self._rx_thread.start()
+        if self.session is not None:
+            self.session.new_run()
         raw_seq = 0
         odom_seq = 0
         trig_seq = 0
@@ -131,8 +135,12 @@ class FakeRio:
                 next_odom += 1.0 / odom_hz
             if paused:
                 next_trig = max(next_trig, now_wall)  # no pulses (and no triggerSeq) while paused
+            elif now_wall >= next_trig and self.session is not None and self.session.pulser_skip():
+                next_trig += 1.0 / trigger_hz   # a skipped tick: no pulse, no triggerSeq
             elif now_wall >= next_trig:
                 ts = self.now()
+                if self.session is not None:
+                    self.session.pulser_fired(trig_seq, ts)
                 self.trigger_ts_bytes.add(struct.pack('<d', ts))
                 table = [(trig_seq, ts)] + table[:4]
                 pkt = self.trigger_packet(packet_seq, table)
@@ -164,3 +172,118 @@ class FakeRio:
             self._rx_thread.join(timeout=1.0)
         self._tx.close()
         self._rx.close()
+
+
+def _f64_bits(ts):
+    return struct.unpack('<q', struct.pack('<d', ts))[0]
+
+
+class FakeRioSession:
+    """The RIO end of the session handshake (docs/session-handshake.md sections 3, 4 and 9), as the
+    bench robot's SessionResponder behaves, for the integration test. Not thread-hot: the trigger
+    loop calls pulser_skip()/pulser_fired(); a 0.1 s loop calls update() with the Orin row.
+
+    RIO row: [version, rio_sid, hb, rio_state, echo_orin_sid, echo_orin_hb, ans_n, start_seq,
+              start_bits, gap_k, answers_last_minute, fault, enabled]
+    """
+
+    WAIT_ORIN, GAP_PENDING, ANSWERED, LIVE, LOST = range(5)
+    ORIN_REQUESTING, ORIN_LIVE = 2, 5
+
+    def __init__(self, now, k=2, t_to=0.5, seed=None):
+        self._now = now                     # the fake controller clock (RIO time)
+        self.k = k
+        self.t_to = t_to
+        self._rng = random.Random(seed)
+        self.restart()
+
+    def restart(self):
+        """A robot-program restart: new rio_sid, everything else forgotten."""
+        self.rio_sid = self._rng.randrange(1, 2**62)
+        self.hb = 0
+        self.state = self.WAIT_ORIN
+        self.orin_sid = 0
+        self.orin_hb = 0
+        self.orin_hb_seen_at = None
+        self.ans_n = 0
+        self.start_seq = -1
+        self.start_ts = None
+        self.answers = []
+        self._pending_n = 0                 # main loop -> pulser
+        self._skips_left = 0
+        self._fired = None                  # pulser -> main loop: (n, seq, ts)
+        self._any_trigger = False           # a trigger fired in this run (S needs an S-1)
+        self.lives = 0
+        self.answered = 0
+
+    def new_run(self):
+        """triggerSeq restarts from 0 (FakeRio.run): the next trigger is the run's first."""
+        self._any_trigger = False
+
+    # trigger loop ------------------------------------------------------------------------
+    def pulser_skip(self):
+        # As SessionStartGate: never make the run's first trigger S (S needs an S-1).
+        if self._pending_n and self._skips_left > 0 and self._any_trigger:
+            self._skips_left -= 1
+            return True
+        return False
+
+    def pulser_fired(self, seq, ts):
+        first = not self._any_trigger
+        self._any_trigger = True
+        if first:
+            return  # the run's first trigger is never S
+        if self._pending_n and self._skips_left == 0 and self._fired is None:
+            self._fired = (self._pending_n, seq, ts)
+            self._pending_n = 0
+
+    # 0.1 s loop -----------------------------------------------------------------------------
+    def update(self, orin):
+        now = self._now()
+        self.hb += 1
+        fresh = False
+        if orin is not None and len(orin) >= 14 and orin[0] == 1:
+            if orin[2] != self.orin_hb or orin[1] != self.orin_sid:
+                self.orin_hb_seen_at = now
+            self.orin_sid, self.orin_hb = orin[1], orin[2]
+            fresh = self.orin_hb_seen_at is not None and now - self.orin_hb_seen_at <= self.t_to
+        if not fresh:
+            if self.state in (self.ANSWERED, self.LIVE):
+                self.state = self.LOST
+            elif self.state != self.LOST:
+                self.state = self.WAIT_ORIN
+            return self.row()
+        if self._fired is not None:
+            n, seq, ts = self._fired
+            self._fired = None
+            self.ans_n, self.start_seq, self.start_ts = n, seq, ts
+            self.answered += 1
+            self.state = self.ANSWERED
+        orin_state, req_n = orin[3], orin[4]
+        if (orin_state == self.ORIN_REQUESTING and req_n > 0 and req_n != self.ans_n
+                and not self._pending_n and self._fired is None):
+            self.answers = [t for t in self.answers if now - t < 60.0]
+            if len(self.answers) < 6:
+                self.answers.append(now)
+                self._pending_n = req_n
+                self._skips_left = self.k
+                self.state = self.GAP_PENDING
+        live_match = (orin_state == self.ORIN_LIVE and orin[5] == self.rio_sid
+                      and orin[4] == self.ans_n and orin[9] == self.start_seq
+                      and self.start_ts is not None and orin[10] == _f64_bits(self.start_ts))
+        if live_match and self.state != self.LIVE:
+            self.state = self.LIVE
+            self.lives += 1
+        elif not live_match and self.state == self.LIVE:
+            self.state = self.WAIT_ORIN
+        elif self.state == self.LOST:
+            self.state = self.WAIT_ORIN
+        return self.row()
+
+    def allows_pose(self, ts):
+        return self.state == self.LIVE and self.start_ts is not None and ts >= self.start_ts
+
+    def row(self):
+        bits = _f64_bits(self.start_ts) if self.start_ts is not None else 0
+        return [1, self.rio_sid, self.hb, self.state, self.orin_sid, self.orin_hb, self.ans_n,
+                self.start_seq, bits, self.k, len(self.answers), 0, 0]

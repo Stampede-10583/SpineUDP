@@ -21,6 +21,12 @@ def test_stats_to_dict_uses_doc_names():
                       'rawRecvd', 'rawSeqGaps', 'rawDecodeErrors', 'trigStalls'}
 
 
+def test_session_codes_are_published():
+    from spine_stats.node import ORIN_CODES
+    codes = {f for f, t in LinkStats.get_fields_and_field_types().items() if t == 'uint32'}
+    assert codes == set(ORIN_CODES)
+
+
 def test_every_link_event_kind_has_a_name():
     from spine_stats.node import EVENT_KINDS
     kinds = {v for k, v in vars(LinkEvent).items() if k.isupper() and isinstance(v, int)}

@@ -12,8 +12,9 @@ find_package(rclcpp_components REQUIRED)
 find_package(diagnostic_msgs REQUIRED)
 find_package(spine_interfaces REQUIRED)
 
-# ROS-free core: wire format, Stream 3 read rule, order gate, trigger stall check.
-add_library(spine_link_core STATIC src/trigger_table.cpp)
+# ROS-free core: wire format, Stream 3 read rule, order gate, trigger stall check, the session
+# handshake state machine and the shared-memory rings (header-only).
+add_library(spine_link_core STATIC src/trigger_table.cpp src/session_core.cpp)
 target_include_directories(spine_link_core PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include/${PROJECT_NAME}>)
@@ -67,6 +68,27 @@ if(BUILD_TESTING)
 
   ament_add_gtest(test_trigger_stall test/test_trigger_stall.cpp)
   target_link_libraries(test_trigger_stall spine_link_core)
+
+  # Session handshake core and rows (D1 option B; docs/session-handshake.md).
+  ament_add_gtest(test_session_core test/test_session_core.cpp)
+  target_link_libraries(test_session_core spine_link_core)
+  ament_add_gtest(test_session_rows test/test_session_rows.cpp)
+  target_link_libraries(test_session_rows spine_link_core)
+
+  # Shared-memory rings (docs/shm-ring.md), the reference consumer for TavSLAM, ring records and ports.
+  ament_add_gtest(test_shm_ring test/test_shm_ring.cpp TIMEOUT 300)
+  target_link_libraries(test_shm_ring spine_link_core)
+  ament_add_gtest(test_shm_reference_consumer test/test_shm_reference_consumer.cpp)
+  target_link_libraries(test_shm_reference_consumer spine_link_core)
+  ament_add_gtest(test_ring_records test/test_ring_records.cpp)
+  target_link_libraries(test_ring_records spine_link_core)
+  ament_add_gtest(test_ring_ports test/test_ring_ports.cpp)
+  target_link_libraries(test_ring_ports spine_link_core)
+
+  # T4 measurement (not a test): one-way and ping-pong latency of a session row through a ring.
+  add_executable(bench_ring_hop test/bench_ring_hop.cpp)
+  target_link_libraries(bench_ring_hop spine_link_core)
+  install(TARGETS bench_ring_hop RUNTIME DESTINATION lib/${PROJECT_NAME})
 endif()
 
 ament_export_include_directories(include/${PROJECT_NAME})

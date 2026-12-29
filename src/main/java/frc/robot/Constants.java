@@ -46,8 +46,42 @@ public final class Constants {
     /** DIO channel wired to the camera trigger inputs, or -1 to run without a DIO pulse. */
     public static final int kTriggerDioChannel = -1;
 
-    /** Width of the hardware trigger pulse. Unchecked against the cameras' minimum. */
+    /**
+     * Width of the hardware trigger pulse. For the active-low camera input this is the low width,
+     * and exposure is this plus 14.26 us (R17-7). 100 us is a bench value nobody has checked.
+     */
     public static final double kTriggerPulseSeconds = 100e-6;
+
+    /**
+     * The camera trigger input is active-low (R17-7): the DIO idles high and pulses low. Check the
+     * polarity and the width on a scope before trusting a camera exposure to it.
+     */
+    public static final boolean kTriggerActiveLow = true;
+
+    /**
+     * Minimum time between two triggers (D6). A too-early trigger is delayed, never skipped, so
+     * {@code triggerSeq} stays consecutive. 0 turns the check off. TavSLAM suggested about 15 ms
+     * at 60 Hz (O-26, unmeasured); left off until the cameras' minimum is known.
+     */
+    public static final double kTriggerMinIntervalSeconds = 0.0;
+
+    /**
+     * Preferences key that turns the session handshake on (docs/session-handshake.md). Default
+     * false: no session topics, no pose gate, the pulser never skips; the bench behaves exactly as
+     * without the handshake. Restart robot code after changing it.
+     */
+    public static final String kSessionEnabledPrefKey = "Spine/sessionEnabled";
+
+    /**
+     * Returns whether the session handshake is on: the {@value #kSessionEnabledPrefKey}
+     * Preference, created false so it shows up for editing.
+     *
+     * @return whether to build the session client
+     */
+    public static boolean sessionEnabled() {
+      Preferences.initBoolean(kSessionEnabledPrefKey, false);
+      return Preferences.getBoolean(kSessionEnabledPrefKey, false);
+    }
 
     /** NetworkTables table for the bench's own telemetry (vision pose, odometry, ordering). */
     public static final String kBenchTable = "SpineBench";

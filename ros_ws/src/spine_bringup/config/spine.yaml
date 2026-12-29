@@ -22,6 +22,28 @@ spine_companion:
     field_from_map_y: 0.0
     field_from_map_yaw: 0.0
     stats_period_s: 1.0          # spine/stats and /diagnostics cadence
+    # Shared-memory rings to TavSLAM's process (docs/shm-ring.md). Off: no shm objects at all.
+    shm_rings: false
+    # Fused poses from the /tavslam.pose ring (shm, needs shm_rings) or the fused_pose topic (ros).
+    pose_source: "ros"
+    ring_name_prefix: ""         # tests only: private ring names
+    ring_poll_period_s: 0.001    # ring thread poll: pose and status rings, session tick (v1 polls)
+    # Session handshake (docs/session-handshake.md). Off: no session topics and no Stream 2 gate.
+    # Turning it on is Aiden's decision after the hardware check.
+    session_enabled: false
+    session_t_hb_s: 0.1          # Aiden 2026-12-09
+    session_t_to_s: 0.5          # Aiden 2026-12-09, PLACEHOLDER until the NT round trip is measured
+    session_t_stale_s: 0.5       # PLACEHOLDER
+    session_t_req_s: 2.0         # PLACEHOLDER
+    session_t_confirm_s: 1.0     # Aiden 2026-12-09
+    session_t_bo0_s: 1.0         # Aiden 2026-12-09
+    session_t_bo_max_s: 10.0     # Aiden 2026-12-09
+    session_t_stable_s: 10.0     # PLACEHOLDER: LIVE this long resets failures, clears faults
+    session_t_fault_s: 10.0      # PLACEHOLDER
+    session_cap_per_minute: 6    # PLACEHOLDER
+    session_fault_failures: 3    # PLACEHOLDER
+    session_gap_k: 2             # Aiden 2026-12-08
+    session_trigger_period_s: 0.016666666666666666
 
 spine_synthetic_pose:
   ros__parameters:
@@ -45,11 +67,17 @@ spine_synthetic_pose:
     noise_xy: 0.005
     noise_theta: 0.002
     seed: 10583                  # 0 = random each run
+    # Play TavSLAM's side of the shm rings (needs the companion's shm_rings). bench session:=true.
+    fake_tavslam_shm: false
+    fake_tavslam_ready: true
+    fake_tavslam_ignore_live: false   # tests only: send every pose, ignoring the session
+    ring_name_prefix: ""
 
 spine_stats:
   ros__parameters:
     nt_server: "10.105.83.2"     # empty = find the RIO by team number
     team: 10583
+    nt_port: 0                   # 0 = the NT4 default (5810); tests only
     nt_identity: "spine-orin"
     log_dir: ""                  # empty = $SPINE_LOG_DIR (set by scripts/env.sh), else ~/.ros/spine_logs
     log_max_bytes: 10485760      # 10 MB per file

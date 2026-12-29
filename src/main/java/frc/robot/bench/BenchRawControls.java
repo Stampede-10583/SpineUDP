@@ -7,6 +7,7 @@ package frc.robot.bench;
 import edu.wpi.first.networktables.BooleanEntry;
 import edu.wpi.first.networktables.DoubleEntry;
 import edu.wpi.first.networktables.IntegerEntry;
+import edu.wpi.first.networktables.IntegerPublisher;
 import edu.wpi.first.networktables.NetworkTable;
 import edu.wpi.first.networktables.NetworkTableInstance;
 import edu.wpi.first.wpilibj.DriverStation;
@@ -37,6 +38,9 @@ import frc.robot.bench.SyntheticRawOdometrySource.RawFaults;
  *   <li>{@code pausePulser} (bool): stop recording triggers, to exercise the Orin's stall check.
  * </ul>
  *
+ * <p>It also publishes {@code trigDelayed}: how many triggers were delayed to keep the minimum
+ * trigger interval (D6).
+ *
  * <p>Every fault defaults to off. Bench only; nothing here belongs in a robot project.
  */
 public final class BenchRawControls extends SubsystemBase {
@@ -55,6 +59,7 @@ public final class BenchRawControls extends SubsystemBase {
   private final IntegerEntry m_encoderResetModule;
   private final BooleanEntry m_backwardStamp;
   private final BooleanEntry m_pausePulser;
+  private final IntegerPublisher m_trigDelayed;
 
   /**
    * @param raw the Stream 4 source to control
@@ -78,6 +83,7 @@ public final class BenchRawControls extends SubsystemBase {
     m_encoderResetModule = f.getIntegerTopic("encoderResetModule").getEntry(-1);
     m_backwardStamp = f.getBooleanTopic("backwardStamp").getEntry(false);
     m_pausePulser = table.getBooleanTopic("pausePulser").getEntry(false);
+    m_trigDelayed = table.getIntegerTopic("trigDelayed").publish();
 
     // Publish the defaults so every control shows up for editing.
     m_skipProbability.set(0.0);
@@ -117,5 +123,6 @@ public final class BenchRawControls extends SubsystemBase {
     }
 
     m_pulser.setPaused(m_pausePulser.get());
+    m_trigDelayed.set(m_pulser.getDelayedPulseCount());
   }
 }

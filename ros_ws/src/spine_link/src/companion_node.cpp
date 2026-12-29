@@ -6,12 +6,28 @@
 //   fused_pose (FusedPose) -> Stream 2 (UDP rio_address:5802)
 //   spine/stats (LinkStats) and /diagnostics every stats_period_s; spine/events (LinkEvent)
 //
+// Shared-memory rings to TavSLAM's process (shm_rings = true; docs/shm-ring.md):
+//   /spine.data      producer, receive thread: every Stream 3 and Stream 4 datagram, verbatim
+//   /spine.session   producer, ring thread:    the SpineSessionRow, every t_hb and on a change
+//   /tavslam.session consumer, ring thread:    TavSLAM's status row (newest)
+//   /tavslam.pose    consumer, ring thread:    FusedPose records (pose_source = shm)
+// The ring thread polls every ring_poll_period_s (1 ms; v1 polls, Aiden 2026-12-13) and also runs
+// the session core's t_hb tick, so a TavSLAM row or a RIO row reaches the core, and a changed row
+// reaches NT and /spine.session, within one poll period, not one heartbeat.
+//
+// Session handshake (session_enabled = true; docs/session-handshake.md, D1 option B): the
+// ROS-free SessionCore runs here; its NT rows go through spine_stats on spine/session/orin_tx and
+// spine/session/rio_rx. While LIVE the core also gates Stream 2 (layer 2, section 7). Both switches
+// default to false: the companion then behaves exactly as before.
+//
 // Threads: one receive thread epolls the Stream 1, 3 and 4 sockets; the fused_pose callback runs
 // on the executor. They share the trigger table and pose pipeline under one mutex. The odometry
 // trackers and the trigger stall detector belong to the receive thread alone.
 //
 // Time: every protocol decision uses RIO time only, the trigger stall check included. The Orin
-// clock is used for nothing but the stats cadence and diagnostic stamps.
+// clock is used for nothing but the stats cadence, diagnostic stamps and liveness timers (session
+// heartbeats and timeouts, ring heartbeats; Aiden 2026-12-08 and D3 2026-12-13). No Orin time is
+// ever written into a row, a ring record, a packet or a pose.
 
 #include <arpa/inet.h>
 #include <netdb.h>
@@ -21,6 +37,7 @@
 #include <unistd.h>
 
 #include <array>
+#include <cmath>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -28,6 +45,8 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -41,9 +60,14 @@
 #include "spine_interfaces/msg/spine_odometry.hpp"
 #include "spine_interfaces/msg/spine_raw_odometry.hpp"
 #include "spine_interfaces/msg/spine_trigger.hpp"
+#include "spine_interfaces/msg/session_row.hpp"
 #include "spine_link/odometry_tracker.hpp"
 #include "spine_link/pose_pipeline.hpp"
 #include "spine_link/protocol.hpp"
+#include "spine_link/ring_ports.hpp"
+#include "spine_link/ring_records.hpp"
+#include "spine_link/session_core.hpp"
+#include "spine_link/session_rows.hpp"
 #include "spine_link/trigger_stall.hpp"
 #include "spine_link/trigger_table.hpp"
 
@@ -95,6 +119,51 @@ sockaddr_in resolve_ipv4(const std::string & host, int port)
   return addr;
 }
 
+// CLOCK_MONOTONIC in ns. Liveness timers only (D3): never data.
+std::int64_t mono_ns()
+{
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(
+    std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+std::int64_t seconds_to_ns(double s)
+{
+  return static_cast<std::int64_t>(s * 1e9);
+}
+
+std::uint64_t random_u64()
+{
+  std::random_device rd;
+  const std::uint64_t v = (std::uint64_t{rd()} << 32) ^ std::uint64_t{rd()};
+  return v != 0 ? v : 1;
+}
+
+session::Config session_config(rclcpp::Node & n)
+{
+  // All PLACEHOLDER except t_hb, t_to, t_confirm and the back-off (Aiden 2026-12-09/13).
+  session::Config c;
+  c.t_hb_ns = seconds_to_ns(n.declare_parameter("session_t_hb_s", 0.1));
+  c.t_to_ns = seconds_to_ns(n.declare_parameter("session_t_to_s", 0.5));
+  c.t_stale_ns = seconds_to_ns(n.declare_parameter("session_t_stale_s", 0.5));
+  c.t_req_ns = seconds_to_ns(n.declare_parameter("session_t_req_s", 2.0));
+  c.t_confirm_ns = seconds_to_ns(n.declare_parameter("session_t_confirm_s", 1.0));
+  c.t_bo0_ns = seconds_to_ns(n.declare_parameter("session_t_bo0_s", 1.0));
+  c.t_bo_max_ns = seconds_to_ns(n.declare_parameter("session_t_bo_max_s", 10.0));
+  c.t_stable_ns = seconds_to_ns(n.declare_parameter("session_t_stable_s", 10.0));
+  c.t_fault_ns = seconds_to_ns(n.declare_parameter("session_t_fault_s", 10.0));
+  c.cap_per_minute = static_cast<int>(n.declare_parameter<std::int64_t>("session_cap_per_minute", 6));
+  c.fault_failures = static_cast<int>(n.declare_parameter<std::int64_t>("session_fault_failures", 3));
+  c.gap_k = static_cast<int>(n.declare_parameter<std::int64_t>("session_gap_k", 2));
+  c.trigger_period_s = n.declare_parameter("session_trigger_period_s", 1.0 / 60.0);
+  return c;
+}
+
+std::string ring_name(const std::string & prefix, const char * base)
+{
+  // base is "/spine.data" etc.; a prefix (tests) gives "/<prefix>spine.data".
+  return prefix.empty() ? std::string(base) : "/" + prefix + std::string(base + 1);
+}
+
 }  // namespace
 
 class SpineCompanionNode : public rclcpp::Node
@@ -125,6 +194,58 @@ public:
     const auto rio_address = declare_parameter("rio_address", std::string("10.105.83.2"));
     const auto rio_port = declare_parameter<std::int64_t>("rio_pose_port", protocol::kVisionPosePort);
     const auto stats_period = declare_parameter("stats_period_s", 1.0);
+    shm_rings_ = declare_parameter("shm_rings", false);
+    session_enabled_ = declare_parameter("session_enabled", false);
+    const auto pose_source = declare_parameter("pose_source", std::string("ros"));
+    if (pose_source != "ros" && pose_source != "shm") {
+      throw std::invalid_argument("pose_source must be ros or shm, got " + pose_source);
+    }
+    pose_from_shm_ = pose_source == "shm";
+    // Combinations that would silence Stream 2 for good are refused at start (review
+    // 2026-12-13): the core needs TavSLAM's status row, which only the ring carries, and TavSLAM
+    // withholds every pose unless the session row says live, which needs the handshake.
+    if (pose_from_shm_ && !shm_rings_) {
+      throw std::invalid_argument("pose_source shm needs shm_rings true");
+    }
+    if (session_enabled_ && !shm_rings_) {
+      throw std::invalid_argument("session_enabled needs shm_rings true (TavSLAM's status ring)");
+    }
+    if (pose_from_shm_ && !session_enabled_) {
+      throw std::invalid_argument(
+              "pose_source shm needs session_enabled true (TavSLAM sends no pose without a LIVE "
+              "session)");
+    }
+    const auto ring_prefix = declare_parameter("ring_name_prefix", std::string(""));
+    ring_poll_ns_ = seconds_to_ns(declare_parameter("ring_poll_period_s", 0.001));
+    const auto scfg = session_config(*this);
+    if (!scfg.valid()) {
+      throw std::invalid_argument("session_* parameters are inconsistent (see session_core.hpp)");
+    }
+    const std::int64_t t_to = scfg.t_to_ns;
+    const std::int64_t t_hb = scfg.t_hb_ns;
+    name_data_ = ring_name(ring_prefix, ring::kDataRing);
+    name_session_ = ring_name(ring_prefix, ring::kSpineSessionRing);
+    name_tav_session_ = ring_name(ring_prefix, ring::kTavslamSessionRing);
+    name_tav_pose_ = ring_name(ring_prefix, ring::kTavslamPoseRing);
+    data_ring_ = std::make_unique<shm::ProducerPort>(name_data_.c_str(),
+      static_cast<std::uint32_t>(ring::kDataSlotPayload),
+      static_cast<std::uint32_t>(ring::kDataCapacity), t_to, t_hb);
+    session_ring_ = std::make_unique<shm::ProducerPort>(name_session_.c_str(),
+      static_cast<std::uint32_t>(ring::kSessionSlotPayload),
+      static_cast<std::uint32_t>(ring::kSessionCapacity), t_to, t_hb);
+    status_ring_ = std::make_unique<shm::ConsumerPort>(name_tav_session_.c_str(), t_to, t_hb,
+      random_u64());
+    pose_ring_ = std::make_unique<shm::ConsumerPort>(name_tav_pose_.c_str(), t_to, t_hb,
+      random_u64());
+    core_ = std::make_unique<session::SessionCore>(scfg, random_u64(), random_u64());
+    if (shm_rings_) {
+      const std::int64_t now = mono_ns();
+      if (!data_ring_->open(random_u64(), now) || !session_ring_->open(random_u64(), now)) {
+        throw std::runtime_error(
+          "cannot create the shared-memory rings " + name_data_ + " and " + name_session_ +
+          ": " + std::strerror(errno));
+      }
+    }
 
     odom_pub_ = create_publisher<msg::SpineOdometry>("spine/odometry", rclcpp::QoS(200));
     trig_pub_ = create_publisher<msg::SpineTrigger>("spine/triggers", rclcpp::QoS(64));
@@ -134,9 +255,20 @@ public:
     stats_pub_ = create_publisher<msg::LinkStats>("spine/stats", rclcpp::QoS(10));
     diag_pub_ = create_publisher<diagnostic_msgs::msg::DiagnosticArray>("/diagnostics", 10);
 
-    pose_sub_ = create_subscription<msg::FusedPose>(
-      "fused_pose", rclcpp::QoS(32),
-      [this](msg::FusedPose::UniquePtr m) {on_fused_pose(*m);});
+    if (!pose_from_shm_) {
+      pose_sub_ = create_subscription<msg::FusedPose>(
+        "fused_pose", rclcpp::QoS(32),
+        [this](msg::FusedPose::UniquePtr m) {
+          on_fused_pose({m->controller_timestamp, m->x, m->y, m->theta, m->valid});
+        });
+    }
+    if (session_enabled_) {
+      orin_tx_pub_ = create_publisher<msg::SessionRow>("spine/session/orin_tx", rclcpp::QoS(10));
+      rio_rx_sub_ = create_subscription<msg::SessionRow>(
+        "spine/session/rio_rx", rclcpp::QoS(10),
+        [this](msg::SessionRow::UniquePtr m) {on_rio_row(*m);});
+    }
+    t_hb_ns_ = t_hb;
 
     rio_addr_ = resolve_ipv4(rio_address, static_cast<int>(rio_port));
     send_fd_ = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
@@ -152,6 +284,11 @@ public:
       std::chrono::duration<double>(stats_period), [this] {publish_stats();});
 
     rx_thread_ = std::thread([this] {receive_loop();});
+    if (shm_rings_ || session_enabled_) {
+      // Without the handshake the session ring still carries a row (live = 0), so TavSLAM sees a
+      // live producer.
+      ring_thread_ = std::thread([this] {ring_loop();});
+    }
     RCLCPP_INFO(
       get_logger(),
       "listening on %s:%ld (odometry), :%ld (triggers), :%ld (raw odometry, %ld modules); "
@@ -159,6 +296,14 @@ public:
       bind_address.c_str(), static_cast<long>(odom_port), static_cast<long>(trig_port),
       static_cast<long>(raw_port), static_cast<long>(raw_modules), rio_address.c_str(),
       static_cast<long>(rio_port));
+    if (shm_rings_ || session_enabled_) {
+      RCLCPP_INFO(
+        get_logger(), "shm rings %s (%s, %s; reading %s%s%s), session handshake %s, poses from %s",
+        shm_rings_ ? "on" : "off", name_data_.c_str(), name_session_.c_str(),
+        name_tav_session_.c_str(), pose_from_shm_ ? ", " : "",
+        pose_from_shm_ ? name_tav_pose_.c_str() : "", session_enabled_ ? "on" : "off",
+        pose_source.c_str());
+    }
   }
 
   ~SpineCompanionNode() override
@@ -168,6 +313,9 @@ public:
     [[maybe_unused]] auto n = ::write(wake_fd_, &one, sizeof(one));
     if (rx_thread_.joinable()) {
       rx_thread_.join();
+    }
+    if (ring_thread_.joinable()) {
+      ring_thread_.join();
     }
     for (int fd : {odom_fd_, trig_fd_, raw_fd_, send_fd_, wake_fd_}) {
       if (fd >= 0) {
@@ -180,13 +328,25 @@ private:
   // ---------------------------------------------------------------------------------------
   // Stream 2: fused_pose -> RIO
   // ---------------------------------------------------------------------------------------
-  void on_fused_pose(const msg::FusedPose & m)
+  void on_fused_pose(const PoseInput & in)
   {
-    const PoseInput in{m.controller_timestamp, m.x, m.y, m.theta, m.valid};
     std::array<std::uint8_t, protocol::kPoseSize> out{};
     PosePipeline::Verdict v;
     {
       std::lock_guard<std::mutex> lock(mutex_);
+      // Layer 2 of the session gates (session-handshake.md section 7): only a pose whose stamp is
+      // bit-for-bit a trigger of this run with triggerSeq >= S, while LIVE. A pose with no fix is
+      // left to the pipeline (counted there). The gate runs before the order gate, so a gated pose
+      // never advances it. A fault never closes this gate by itself (D4).
+      const bool has_fix = in.valid && std::isfinite(in.x) && std::isfinite(in.y) &&
+        std::isfinite(in.theta);
+      if (session_enabled_ && has_fix) {
+        const auto g = core_->gate_pose(in.controller_timestamp);
+        core_->count_gate(g);
+        if (g != session::GateVerdict::kPass) {
+          return;
+        }
+      }
       v = pipeline_.process(in, table_.has_trigger(), table_.newest_timestamp(), out);
     }
     switch (v) {
@@ -225,7 +385,13 @@ private:
     std::array<std::uint8_t, protocol::raw_size(protocol::kRawMaxModules) + 1> buf{};
     static_assert(protocol::raw_size(protocol::kRawMaxModules) >= protocol::kTrigSize);
     while (running_) {
-      const int n = ::epoll_wait(ep, events.data(), static_cast<int>(events.size()), 500);
+      // 50 ms when the data ring is on, so its producer heartbeat (0.1 s) never lapses.
+      const int n = ::epoll_wait(ep, events.data(), static_cast<int>(events.size()),
+          shm_rings_ ? 50 : 500);
+      if (shm_rings_) {
+        data_ring_->tick(mono_ns());
+        data_fault_.store(static_cast<std::uint32_t>(data_ring_->fault()), std::memory_order_relaxed);
+      }
       for (int i = 0; i < n; ++i) {
         const int fd = events[static_cast<std::size_t>(i)].data.fd;
         if (fd == wake_fd_) {
@@ -295,12 +461,19 @@ private:
       return;
     }
     ++trig_recvd_;
+    write_data_ring(ring::kStream3, d, len);
     TriggerTable::Result r;
     {
       std::lock_guard<std::mutex> lock(mutex_);
       r = table_.process(*p);
       if (r.restarted) {
         pipeline_.on_rio_restart(table_.newest_timestamp());
+        core_->on_stream3_restart(mono_ns());
+      }
+      if (r.outcome == TriggerTable::Outcome::kNew) {
+        for (std::size_t i = 0; i < r.fresh_count; ++i) {
+          core_->on_trigger(r.fresh[i].trigger_seq, r.fresh[i].timestamp);
+        }
       }
     }
     if (r.outcome == TriggerTable::Outcome::kDecodeError) {
@@ -343,6 +516,7 @@ private:
       return;
     }
     ++raw_recvd_;
+    write_data_ring(ring::kStream4, d, len);
     const auto r = raw_tracker_.process(p->seq, p->sample_ts);
     if (r.outcome == OdometryTracker::Outcome::kStale) {
       return;
@@ -414,6 +588,178 @@ private:
   }
 
   // ---------------------------------------------------------------------------------------
+  // Shared-memory rings and the session handshake
+  // ---------------------------------------------------------------------------------------
+  // Receive thread only (the data ring's single producer). Datagram bytes verbatim; no time added.
+  void write_data_ring(std::uint16_t type, const std::uint8_t * d, std::size_t len)
+  {
+    if (!shm_rings_ || len > ring::kDataSlotPayload) {
+      return;
+    }
+    data_ring_->write(type, d, static_cast<std::uint16_t>(len), mono_ns());
+  }
+
+  // Executor: a /Spine/Session/rio value relayed by spine_stats.
+  void on_rio_row(const msg::SessionRow & m)
+  {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      // Read under the lock: the core's calls must see now_ns in order across threads, or a
+      // race would look like the clock going backwards.
+      const std::int64_t now = mono_ns();
+      const auto row = m.present ?
+        session::RioRow::parse(m.values.data(), m.values.size()) : std::nullopt;
+      if (row) {
+        core_->on_rio_row(*row, now);
+      } else {
+        core_->on_rio_absent(now);
+      }
+      core_->advance(now);
+    }
+    // The ring thread sends the changed rows within one poll period (take_changed()).
+  }
+
+  // Ring thread: TavSLAM's newest status row into the core.
+  void read_status_ring(std::int64_t now)
+  {
+    {
+      bool gap = false;
+      if (status_ring_->service(now, gap)) {
+        std::array<std::uint8_t, ring::kSessionSlotPayload> buf{};
+        std::uint16_t type = 0;
+        std::uint16_t len = 0;
+        for (int i = 0; i < 4; ++i) {  // a resync returns at once; read again after it
+          const auto r = status_ring_->consumer().read_newest(buf.data(), buf.size(), type, len);
+          if (r.status == shm::ReadStatus::kResync) {
+            ++ring_resyncs_;
+            continue;
+          }
+          if (r.status == shm::ReadStatus::kRecord && type == ring::kTavslamStatusRow) {
+            const auto row = session::decode_tavslam_status_row(buf.data(), len);
+            if (row) {
+              std::lock_guard<std::mutex> lock(mutex_);
+              core_->on_tavslam_status(*row, mono_ns());
+            }
+          }
+          break;
+        }
+      }
+      if (gap) {
+        ++ring_resyncs_;
+      }
+    }
+  }
+
+  // Ring thread only.
+  session::Fault worst_ring_fault() const
+  {
+    if (!shm_rings_) {
+      return session::Fault::kNone;
+    }
+    const auto data = static_cast<shm::RingFault>(data_fault_.load(std::memory_order_relaxed));
+    for (const auto f : {data, session_ring_->fault(), status_ring_->fault(),
+        pose_from_shm_ ? pose_ring_->fault() : shm::RingFault::kNone})
+    {
+      if (f != shm::RingFault::kNone) {
+        return static_cast<session::Fault>(static_cast<std::int64_t>(f));
+      }
+    }
+    return session::Fault::kNone;
+  }
+
+  // Sends the Orin row (NT relay) and the TavSLAM row (ring) when `always` or on a change.
+  void publish_session(std::int64_t now, bool always)
+  {
+    session::OrinRowArray orin{};
+    session::SpineSessionRow srow{};
+    bool changed = false;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      changed = core_->take_changed();
+      orin = core_->orin_row();
+      srow = core_->spine_row();
+      session_state_.store(static_cast<std::uint32_t>(core_->state()), std::memory_order_relaxed);
+      session_fault_.store(static_cast<std::uint32_t>(core_->fault()), std::memory_order_relaxed);
+    }
+    if (!always && !changed) {
+      return;
+    }
+    if (session_enabled_) {
+      auto m = std::make_unique<msg::SessionRow>();
+      m->values.assign(orin.begin(), orin.end());
+      m->present = true;
+      orin_tx_pub_->publish(std::move(m));
+    }
+    if (shm_rings_) {
+      std::array<std::uint8_t, session::kSpineRowSize> buf{};
+      if (session::encode_spine_session_row(srow, buf.data(), buf.size())) {
+        session_ring_->write(ring::kSpineSessionRow, buf.data(),
+          static_cast<std::uint16_t>(buf.size()), now);
+      }
+      session_ring_->tick(now);
+    }
+  }
+
+  // Ring thread: the single owner of /spine.session (producer), /tavslam.session and
+  // /tavslam.pose (consumer), and the session core's heartbeat tick.
+  void ring_loop()
+  {
+    std::int64_t next_tick = mono_ns();
+    while (running_) {
+      const std::int64_t now = mono_ns();
+      if (shm_rings_) {
+        read_status_ring(now);
+      }
+      if (pose_from_shm_) {
+        read_pose_ring(now);
+      }
+      const bool tick = now >= next_tick;
+      if (tick) {
+        next_tick = now + t_hb_ns_;
+      }
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        core_->set_ring_fault(worst_ring_fault());
+        core_->advance(mono_ns());
+      }
+      publish_session(now, tick);
+      if (shm_rings_) {
+        session_ring_->tick(now);
+      }
+      std::this_thread::sleep_for(std::chrono::nanoseconds(ring_poll_ns_));
+    }
+  }
+
+  void read_pose_ring(std::int64_t now)
+  {
+    std::array<std::uint8_t, ring::kPoseSlotPayload> buf{};
+    {
+      bool gap = false;
+      if (pose_ring_->service(now, gap)) {
+        for (int i = 0; i < 64; ++i) {
+          std::uint16_t type = 0;
+          std::uint16_t len = 0;
+          const auto r = pose_ring_->consumer().read(buf.data(), buf.size(), type, len);
+          if (r.status == shm::ReadStatus::kResync) {
+            ++ring_resyncs_;
+            continue;
+          }
+          if (r.status != shm::ReadStatus::kRecord) {
+            break;
+          }
+          ring::FusedPoseRecord rec;
+          if (type == ring::kFusedPose && ring::decode_fused_pose(buf.data(), len, rec)) {
+            on_fused_pose({rec.controller_timestamp, rec.x, rec.y, rec.theta, rec.valid});
+          }
+        }
+      }
+      if (gap) {
+        ++ring_resyncs_;
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------------------
   // Stats, diagnostics and events
   // ---------------------------------------------------------------------------------------
   void emit_event(std::uint8_t kind, double controller_ts, const std::string & detail)
@@ -447,6 +793,31 @@ private:
     s->trig_stalls = trig_stalls_;
     s->rio_restarts = rio_restarts_;
     s->last_restart_controller_timestamp = last_restart_ts_;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      const auto & c = core_->counters();
+      s->session_starts = static_cast<std::uint64_t>(c.starts);
+      s->session_lives = static_cast<std::uint64_t>(c.lives);
+      s->session_failures_total = static_cast<std::uint64_t>(c.failures_total);
+      s->session_restarts_rio = static_cast<std::uint64_t>(c.rio_restarts);
+      s->session_restarts_tavslam = static_cast<std::uint64_t>(c.tavslam_restarts);
+      s->withheld_session_not_live = static_cast<std::uint64_t>(c.gate_not_live);
+      s->withheld_session_not_in_table = static_cast<std::uint64_t>(c.gate_not_in_table);
+      s->withheld_session_before_start = static_cast<std::uint64_t>(c.gate_before_start);
+      s->session_clock_backwards = static_cast<std::uint64_t>(c.clock_backwards);
+    }
+    if (shm_rings_) {
+      // Header loads only (peek), safe from this thread.
+      const auto d = data_ring_->counters();
+      const auto ss = session_ring_->counters();
+      s->ring_written = d.written + ss.written;
+      s->ring_unwritten = d.unwritten + ss.unwritten;
+      s->ring_full_events = d.full_events + ss.full_events;
+      s->ring_not_attached = d.not_attached + ss.not_attached;
+    }
+    s->ring_resyncs = ring_resyncs_;
+    s->session_state = session_state_.load(std::memory_order_relaxed);
+    s->session_fault = session_fault_.load(std::memory_order_relaxed);
 
     diagnostic_msgs::msg::DiagnosticArray diag;
     diag.header.stamp = s->stamp;
@@ -459,7 +830,8 @@ private:
     prev_odom_recvd_ = s->odom_recvd;
     prev_trig_recvd_ = s->trig_recvd;
     prev_raw_recvd_ = s->raw_recvd;
-    if (odom_flowing && trig_flowing && raw_flowing && !trig_stalled_) {
+    const bool ring_trouble = s->session_fault != 0;
+    if (odom_flowing && trig_flowing && raw_flowing && !trig_stalled_ && !ring_trouble) {
       st.level = diagnostic_msgs::msg::DiagnosticStatus::OK;
       st.message = "RIO streams flowing";
     } else {
@@ -474,6 +846,10 @@ private:
         std::string message = silent.empty() ? "" : "no Stream " + silent + " traffic";
         if (trig_stalled_) {
           message += message.empty() ? "trigger stall" : "; trigger stall";
+        }
+        if (ring_trouble) {
+          message += (message.empty() ? "session/ring fault " : "; session/ring fault ") +
+            std::to_string(s->session_fault);
         }
         st.message = message;
       }
@@ -500,6 +876,15 @@ private:
     kv("rawDecodeErrors", s->raw_decode_errors);
     kv("trigStalls", s->trig_stalls);
     kv("rioRestarts", s->rio_restarts);
+    if (shm_rings_ || session_enabled_) {
+      kv("sessionState", s->session_state);
+      kv("sessionFault", s->session_fault);
+      kv("sessionStarts", s->session_starts);
+      kv("sessionLives", s->session_lives);
+      kv("ringUnwritten", s->ring_unwritten);
+      kv("ringFullEvents", s->ring_full_events);
+      kv("ringResyncs", s->ring_resyncs);
+    }
     diag.status.push_back(std::move(st));
 
     stats_pub_->publish(std::move(s));
@@ -509,10 +894,29 @@ private:
   static constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
   static constexpr std::size_t kRawModules = protocol::kRawRobotModuleCount;
 
-  // Shared between the receive thread and the fused_pose callback.
+  // Shared between the receive thread, the fused_pose callback, the pose thread and the session
+  // timer.
   std::mutex mutex_;
   TriggerTable table_;
   PosePipeline pipeline_;
+  std::unique_ptr<session::SessionCore> core_;
+
+  // Rings: each port is used by one thread only (see the file header).
+  bool shm_rings_ = false;
+  bool session_enabled_ = false;
+  bool pose_from_shm_ = false;
+  std::int64_t ring_poll_ns_ = 1'000'000;
+  std::string name_data_, name_session_, name_tav_session_, name_tav_pose_;
+  std::unique_ptr<shm::ProducerPort> data_ring_;      // receive thread
+  std::unique_ptr<shm::ProducerPort> session_ring_;   // ring thread
+  std::unique_ptr<shm::ConsumerPort> status_ring_;    // ring thread
+  std::unique_ptr<shm::ConsumerPort> pose_ring_;      // ring thread
+  std::atomic<std::uint32_t> data_fault_{0};
+  std::int64_t t_hb_ns_ = 100'000'000;
+  std::atomic<std::uint64_t> ring_resyncs_{0};
+  std::atomic<std::uint32_t> session_state_{0};
+  std::atomic<std::uint32_t> session_fault_{0};
+  std::thread ring_thread_;
 
   // Receive thread only.
   OdometryTracker odom_tracker_;
@@ -545,6 +949,8 @@ private:
   rclcpp::Publisher<msg::LinkStats>::SharedPtr stats_pub_;
   rclcpp::Publisher<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr diag_pub_;
   rclcpp::Subscription<msg::FusedPose>::SharedPtr pose_sub_;
+  rclcpp::Publisher<msg::SessionRow>::SharedPtr orin_tx_pub_;
+  rclcpp::Subscription<msg::SessionRow>::SharedPtr rio_rx_sub_;
   rclcpp::TimerBase::SharedPtr stats_timer_;
 };
 

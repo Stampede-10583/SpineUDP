@@ -34,6 +34,12 @@ import java.util.function.ObjIntConsumer;
  *
  * <p>Allocation-free per loop: the drain consumer is held in a field, the arrays are preallocated,
  * and no {@code Pose2d} is built.
+ *
+ * <p><b>Session handshake</b>: with a {@link SpineSessionClient} (only when the {@code
+ * Spine/sessionEnabled} Preference is on) each loop first steps the client, then applies only the
+ * poses its responder allows (LIVE and stamped at or after S, design section 7 layer 3) and counts
+ * the rest in {@code poseSessionGated}. Without a client (null) every pose is applied as before
+ * and no {@code poseSessionGated} topic exists.
  */
 public final class SpineBenchSubsystem extends SubsystemBase {
   private final VisionPoseReceiver m_receiver;
@@ -45,6 +51,8 @@ public final class SpineBenchSubsystem extends SubsystemBase {
   private final IntegerPublisher m_posesSeenPub;
   private final IntegerPublisher m_outOfOrderPub;
   private final DoubleArrayPublisher m_odomPosePub;
+  private final SpineSessionClient m_session; // null: no session handshake
+  private final IntegerPublisher m_sessionGatedPub; // null without a session
 
   private final double[] m_visionPose = new double[3];
   private final double[] m_odomPose = new double[3];
@@ -54,6 +62,7 @@ public final class SpineBenchSubsystem extends SubsystemBase {
   private double m_newestTimestamp;
   private long m_posesSeen;
   private long m_outOfOrder;
+  private long m_sessionGated;
 
   /**
    * @param receiver the Stream 2 receiver to drain; started by the caller
@@ -62,7 +71,22 @@ public final class SpineBenchSubsystem extends SubsystemBase {
    */
   public SpineBenchSubsystem(
       VisionPoseReceiver receiver, SyntheticOdometrySource odometry, String tableName) {
+    this(receiver, odometry, tableName, null);
+  }
+
+  /**
+   * @param receiver the Stream 2 receiver to drain; started by the caller
+   * @param odometry the synthetic Stream 1 source, evaluated here for telemetry only
+   * @param tableName NetworkTables table to publish under
+   * @param session the session client, or null for no session handshake
+   */
+  public SpineBenchSubsystem(
+      VisionPoseReceiver receiver,
+      SyntheticOdometrySource odometry,
+      String tableName,
+      SpineSessionClient session) {
     m_receiver = receiver;
+    m_session = session;
     m_odometry = odometry;
     NetworkTable table = NetworkTableInstance.getDefault().getTable(tableName);
     m_visionPosePub = table.getDoubleArrayTopic("visionPose").publish();
@@ -70,10 +94,15 @@ public final class SpineBenchSubsystem extends SubsystemBase {
     m_posesSeenPub = table.getIntegerTopic("visionPosesSeen").publish();
     m_outOfOrderPub = table.getIntegerTopic("poseOutOfOrder").publish();
     m_odomPosePub = table.getDoubleArrayTopic("odomPose").publish();
+    m_sessionGatedPub =
+        session != null ? table.getIntegerTopic("poseSessionGated").publish() : null;
   }
 
   @Override
   public void periodic() {
+    if (m_session != null) {
+      m_session.periodic();
+    }
     if (m_receiver.readPackets() > 0) {
       m_receiver.forEachPacket(m_onPose);
     }
@@ -87,6 +116,9 @@ public final class SpineBenchSubsystem extends SubsystemBase {
     }
     m_posesSeenPub.set(m_posesSeen);
     m_outOfOrderPub.set(m_outOfOrder);
+    if (m_sessionGatedPub != null) {
+      m_sessionGatedPub.set(m_sessionGated);
+    }
 
     m_odometry.fillAt(now, m_odomSample);
     m_odomPose[0] = m_odomSample.x;
@@ -96,7 +128,15 @@ public final class SpineBenchSubsystem extends SubsystemBase {
   }
 
   private void onPose(VisionPoseReceiver.PoseView pose, int index) {
-    double ts = pose.getTimestamp();
+    applyPose(pose.getTimestamp(), pose.getX(), pose.getY(), pose.getTheta());
+  }
+
+  /** One drained pose. Package-private for tests; otherwise only the drain calls it. */
+  void applyPose(double ts, double x, double y, double theta) {
+    if (m_session != null && !m_session.responder().allowsPose(ts)) {
+      m_sessionGated++; // not LIVE, or stamped before S: not applied
+      return;
+    }
     if (m_haveVision && ts <= m_newestTimestamp) {
       m_outOfOrder++;
     } else {
@@ -104,9 +144,24 @@ public final class SpineBenchSubsystem extends SubsystemBase {
     }
     m_haveVision = true;
     m_posesSeen++;
-    m_visionPose[0] = pose.getX();
-    m_visionPose[1] = pose.getY();
-    m_visionPose[2] = pose.getTheta();
+    m_visionPose[0] = x;
+    m_visionPose[1] = y;
+    m_visionPose[2] = theta;
+  }
+
+  /** @return poses applied so far (the bench's stand-in for the estimator) */
+  public long getPosesSeen() {
+    return m_posesSeen;
+  }
+
+  /** @return poses the session gate did not apply */
+  public long getSessionGatedCount() {
+    return m_sessionGated;
+  }
+
+  /** @return the latest applied pose's x */
+  double getLastX() {
+    return m_visionPose[0];
   }
 
   /**

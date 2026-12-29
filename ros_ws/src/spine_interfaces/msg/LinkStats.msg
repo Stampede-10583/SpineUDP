@@ -29,3 +29,23 @@ uint64 trig_stalls       # stall episodes, each counted once
 # RIO restarts
 uint64 rio_restarts
 float64 last_restart_controller_timestamp  # RIO time of the first packet after the latest restart; NaN if none
+
+# Session handshake (docs/session-handshake.md; all zero while session_enabled is false)
+uint64 session_starts           # start requests published (req_n raised)
+uint64 session_lives            # times the session went LIVE
+uint64 session_failures_total   # failed starts and short sessions (each sent the core to BACKOFF)
+uint64 session_restarts_rio     # RIO session id changed (robot program restarted)
+uint64 session_restarts_tavslam # TavSLAM instance changed
+uint64 withheld_session_not_live     # Stream 2 gate: session not LIVE
+uint64 withheld_session_not_in_table # Stream 2 gate: stamp not a known trigger of this run
+uint64 withheld_session_before_start # Stream 2 gate: trigger before the start trigger S
+uint64 session_clock_backwards  # Orin monotonic clock went backwards (liveness timers only)
+
+# Shared-memory rings to TavSLAM (docs/shm-ring.md)
+uint64 ring_written      # records written to /spine.data and /spine.session
+uint64 ring_unwritten    # records NOT written (full ring or stalled consumer); cumulative, never reset
+uint64 ring_full_events  # transitions into RING_FULL
+uint64 ring_not_attached # records skipped because no consumer had attached yet (not a fault)
+uint64 ring_resyncs      # times the companion's consumer of /tavslam.* saw a producer restart or epoch
+uint32 session_state     # SessionCore state (0 NOT_READY .. 6 BACKOFF)
+uint32 session_fault     # fault code shown to the operator (0 = none); ring faults included
